@@ -3,7 +3,6 @@ package ani.dantotsu.media.manga
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -25,71 +24,56 @@ data class ImageData(
     val page: Page,
     val source: HttpSource
 ) {
+    /**
+     * The page as a bitmap, through its source (headers, rate limit, interceptors), the reader's
+     * disk cache, and - like Mihon - one url refresh for an expired/signed url.
+     */
     suspend fun fetchAndProcessImage(
         page: Page,
         httpSource: HttpSource
-    ): Bitmap? {
-        return withContext(Dispatchers.IO) {
-            try {
-                val dataSaver = createDataSaver()
-                val compressedUrl = dataSaver.compress(page.imageUrl ?: "")
-                
-                val originalUrl = page.imageUrl
-                var bitmap: Bitmap? = null
-                var success = false
-
-                val decodeOptions = BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.RGB_565
-                }
-
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        try {
+            // Pages whose image url needs its own request are resolved here, on first load.
+            MangaImageFetcher.ensureImageUrl(page, httpSource)
+            val originalUrl = page.imageUrl
+            if (originalUrl != null && !MangaImageFetcher.isDataUri(originalUrl)) {
+                val compressedUrl = createDataSaver().compress(originalUrl)
                 if (compressedUrl != originalUrl) {
-                    try {
-                        page.imageUrl = compressedUrl
-                        val response = httpSource.getImage(page)
-                        Logger.log("DataSaver Response: ${response.code} - ${response.message}")
-                        if (response.isSuccessful) {
-                            bitmap = response.use {
-                                it.body.byteStream().use { inputStream ->
-                                    BitmapFactory.decodeStream(inputStream, null, decodeOptions)
-                                }
-                            }
-                            if (bitmap != null) {
-                                success = true
-                            }
-                        } else {
-                            response.close()
-                        }
-                    } catch (e: Exception) {
-                        Logger.log("DataSaver failed, falling back to original: ${e.message}")
-                    } finally {
-                        page.imageUrl = originalUrl
-                    }
+                    fetchDataSaver(page, httpSource, originalUrl, compressedUrl)?.let { return@withContext it }
+                    Logger.log("DataSaver failed or was blocked by Cloudflare; falling back to original URL: $originalUrl")
                 }
-
-                if (!success) {
-                    if (compressedUrl != originalUrl) {
-                        Logger.log("DataSaver failed or was blocked by Cloudflare; falling back to original URL: $originalUrl")
-                    }
-                    val response = httpSource.getImage(page)
-                    Logger.log("Response: ${response.code} - ${response.message}")
-                    if (response.isSuccessful) {
-                        bitmap = response.use {
-                            it.body.byteStream().use { inputStream ->
-                                BitmapFactory.decodeStream(inputStream, null, decodeOptions)
-                            }
-                        }
-                    } else {
-                        response.close()
-                    }
-                }
-
-                return@withContext bitmap
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Logger.log("MangaCache image fetch error: ${e.message}")
-                return@withContext null
             }
+            val bytes = MangaImageFetcher.fetchFromSource(page, httpSource) ?: return@withContext null
+            // Bytes first, then BitmapFactory with a libvips fallback (AVIF/JXL/HEIF).
+            MangaImageFetcher.decodeBitmap(bytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.log("MangaCache image fetch error: ${e.message}")
+            null
+        }
+    }
+
+    private suspend fun fetchDataSaver(
+        page: Page,
+        httpSource: HttpSource,
+        originalUrl: String,
+        compressedUrl: String
+    ): Bitmap? {
+        return try {
+            page.imageUrl = compressedUrl
+            val response = httpSource.getImage(page)
+            Logger.log("DataSaver Response: ${response.code} - ${response.message}")
+            response.use {
+                if (it.isSuccessful) MangaImageFetcher.decodeBitmap(it.body.bytes()) else null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.log("DataSaver failed, falling back to original: ${e.message}")
+            null
+        } finally {
+            page.imageUrl = originalUrl
         }
     }
 }
@@ -147,7 +131,9 @@ fun saveImage(
 }
 
 class MangaCache {
-    private val maxEntries = 500
+    // ImageData is tiny (a Page and a source reference); keep plenty so a long session or a
+    // second reader instance never falls back to loading without the source's client.
+    private val maxEntries = 3000
     private val cache = LruCache<String, ImageData>(maxEntries)
     private val cacheSizeKb = ((Runtime.getRuntime().maxMemory() / 1024) / 8).toInt().coerceIn(32 * 1024, 96 * 1024)
     private class CachedBitmap(val bitmap: Bitmap, val sizeKb: Int)

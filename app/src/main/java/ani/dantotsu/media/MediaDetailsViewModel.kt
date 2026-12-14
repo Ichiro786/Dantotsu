@@ -47,12 +47,19 @@ import ani.dantotsu.util.Logger
 import com.bumptech.glide.load.resource.bitmap.BitmapTransformation
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.source.model.SManga
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.serialization.json.Json
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -721,13 +728,47 @@ class MediaDetailsViewModel : ViewModel() {
     var watchSources: WatchSources? = null
 
     private val episodes = MutableLiveData<MutableMap<Int, MutableMap<String, Episode>>>(null)
-    private val epsLoaded = mutableMapOf<Int, MutableMap<String, Episode>>()
+    // written from several IO coroutines and read on main
+    private val epsLoaded: MutableMap<Int, MutableMap<String, Episode>> = ConcurrentHashMap()
+    // one in-flight episode load per source, so concurrent callers share it
+    private val episodeLoadJobs = ConcurrentHashMap<Int, Deferred<Unit>>()
     fun getEpisodes(): LiveData<MutableMap<Int, MutableMap<String, Episode>>> = episodes
     fun invalidateSource(sourceIndex: Int) {
         epsLoaded.remove(sourceIndex)
     }
 
+    /** Re-posts the already loaded episodes (e.g. after episode metadata arrived). */
+    fun repostEpisodes() {
+        if (epsLoaded.isNotEmpty()) episodes.postValue(epsLoaded)
+    }
+
     suspend fun loadEpisodes(media: Media, i: Int, invalidate: Boolean = false) {
+        if (!invalidate) {
+            val running = episodeLoadJobs[i]
+            if (running != null && running.isActive) {
+                try {
+                    running.await()
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                }
+                if (!epsLoaded[i].isNullOrEmpty()) {
+                    episodes.postValue(epsLoaded)
+                    return
+                }
+            }
+        }
+        coroutineScope {
+            val job = async { loadEpisodesInternal(media, i, invalidate) }
+            episodeLoadJobs[i] = job
+            try {
+                job.await()
+            } finally {
+                episodeLoadJobs.remove(i, job)
+            }
+        }
+    }
+
+    private suspend fun loadEpisodesInternal(media: Media, i: Int, invalidate: Boolean) {
         val isOffline = watchSources?.get(i) is OfflineAnimeParser
         val current = epsLoaded[i]
         if (current.isNullOrEmpty() || invalidate || isOffline) {
@@ -772,36 +813,94 @@ class MediaDetailsViewModel : ViewModel() {
     private var episode = MutableLiveData<Episode?>(null)
     fun getEpisode(): LiveData<Episode?> = episode
 
-    suspend fun loadEpisodeVideos(ep: Episode, i: Int, post: Boolean = true) {
+    /**
+     * One in-flight server load per episode/source: the next-episode prefetch, the Next
+     * button and the selector used to each start their own extension requests for the same
+     * episode. A second caller now joins the running load (and gets the servers found so far
+     * replayed to its callback) instead of starting another one.
+     */
+    private val videoLoadJobs = ConcurrentHashMap<String, Deferred<Boolean>>()
+
+    private suspend fun sharedVideoLoad(key: String, block: suspend () -> Boolean): Boolean {
+        val job = videoLoadJobs.compute(key) { _, running ->
+            if (running != null && !running.isCompleted) running
+            else viewModelScope.async(Dispatchers.IO) { block() }
+        }!!
+        return try {
+            job.await()
+        } catch (e: CancellationException) {
+            // our caller was cancelled -> rethrow; the shared load was cancelled -> no result
+            currentCoroutineContext().ensureActive()
+            false
+        } catch (e: Exception) {
+            Logger.log("Video server load failed: ${e.message}")
+            false
+        } finally {
+            if (job.isCompleted) videoLoadJobs.remove(key, job)
+        }
+    }
+
+    suspend fun loadEpisodeVideos(
+        ep: Episode,
+        i: Int,
+        post: Boolean = true,
+        resolveLazily: Boolean = false,
+    ) {
         val link = ep.link ?: return
         if (!ep.allStreams || ep.extractors.isNullOrEmpty()) {
-            val existingExtractors = ep.extractors?.toMutableList() ?: mutableListOf()
-            val list = mutableListOf<VideoExtractor>()
-            ep.extractors = list
-            watchSources?.get(i)?.apply {
-                if (!post && !allowsPreloading) return@apply
-                ep.sEpisode?.let {
-                    loadByVideoServers(link, ep.extra, it) { extractor ->
-                        if (extractor.videos.isNotEmpty()) {
-                            list.add(extractor)
-                            ep.extractorCallback?.invoke(extractor)
-                        }
-                    }
-                }
-                ep.extractorCallback = null
-                if (list.isNotEmpty())
-                    ep.allStreams = true
-                else if (existingExtractors.isNotEmpty())
-                    ep.extractors = existingExtractors
+            // a preload of a source that doesn't allow preloading must not become the shared
+            // load a real (posting) caller joins and gets nothing from
+            if (!post && watchSources?.get(i)?.allowsPreloading == false) return
+            val key = "all|$i|$link"
+            val joining = videoLoadJobs[key]?.isCompleted == false
+            if (joining) {
+                // replay what the running load already found to this caller's callback
+                ep.extractors?.toList()?.forEach { ep.extractorCallback?.invoke(it) }
+            }
+            sharedVideoLoad(key) {
+                loadEpisodeVideosNow(ep, link, i, post, resolveLazily)
+                true
             }
         }
-
 
         if (post) {
             episode.postValue(ep)
             MainScope().launch(Dispatchers.Main) {
                 episode.value = null
             }
+        }
+    }
+
+    private suspend fun loadEpisodeVideosNow(
+        ep: Episode,
+        link: String,
+        i: Int,
+        post: Boolean,
+        resolveLazily: Boolean,
+    ) {
+        if (ep.allStreams && !ep.extractors.isNullOrEmpty()) return
+        val existingExtractors = ep.extractors?.toMutableList() ?: mutableListOf()
+        // filled from several IO threads while the UI reads it
+        val list: MutableList<VideoExtractor> = CopyOnWriteArrayList()
+        ep.extractors = list
+        watchSources?.get(i)?.apply {
+            if (!post && !allowsPreloading) {
+                ep.extractors = existingExtractors
+                return@apply
+            }
+            ep.sEpisode?.let {
+                loadByVideoServers(link, ep.extra, it, resolveLazily) { extractor ->
+                    if (extractor.videos.isNotEmpty()) {
+                        list.add(extractor)
+                        ep.extractorCallback?.invoke(extractor)
+                    }
+                }
+            }
+            ep.extractorCallback = null
+            if (list.isNotEmpty())
+                ep.allStreams = true
+            else if (existingExtractors.isNotEmpty())
+                ep.extractors = existingExtractors
         }
     }
 
@@ -882,33 +981,29 @@ class MediaDetailsViewModel : ViewModel() {
         val link = ep.link ?: return false
 
         if (ep.extractors?.find { it.server.name == server || it.isPreferred } == null) {
-            Log.d("AnimeDownloader", "Loading Video Server for episode: ${ep.number}, selected server: $server")
-            if(ep.extractors == null){
-                ep.extractors = mutableListOf(watchSources?.get(selected.sourceIndex)?.let {
-                    selected.sourceIndex = selected.sourceIndex
-                    if (!post && !it.allowsPreloading) null
-                    else ep.sEpisode?.let { it1 ->
-                        it.loadSingleVideoServer(
-                            server, link, ep.extra,
-                            it1, post
-                        )
+            val sourceIndex = selected.sourceIndex
+            val loaded = sharedVideoLoad("one|$sourceIndex|$link|$server") {
+                if (ep.extractors?.find { it.server.name == server || it.isPreferred } != null) {
+                    return@sharedVideoLoad true
+                }
+                Log.d("AnimeDownloader", "Loading Video Server for episode: ${ep.number}, selected server: $server")
+                val parser = watchSources?.get(sourceIndex) ?: return@sharedVideoLoad false
+                if (!post && !parser.allowsPreloading) return@sharedVideoLoad false
+                val sEpisode = ep.sEpisode ?: return@sharedVideoLoad false
+                val extractor = parser.loadSingleVideoServer(server, link, ep.extra, sEpisode, post)
+                    ?: return@sharedVideoLoad false
+                synchronized(ep) {
+                    val current = ep.extractors
+                    if (current == null) {
+                        ep.extractors = CopyOnWriteArrayList(listOf(extractor))
+                    } else {
+                        current.add(extractor)
                     }
-                } ?: return false)
+                }
+                ep.allStreams = false
+                true
             }
-            else{
-                ep.extractors!!.add(watchSources?.get(selected.sourceIndex)?.let {
-                    selected.sourceIndex = selected.sourceIndex
-                    if (!post && !it.allowsPreloading) null
-                    else ep.sEpisode?.let { it1 ->
-                        it.loadSingleVideoServer(
-                            server, link, ep.extra,
-                            it1, post
-                        )
-                    }
-                } ?: return false)
-            }
-            //ep.extractors?.forEach { Log.d("AnimeDownloader", "Extractor episode ${ep.number}: ${it.server.name}") }
-            ep.allStreams = false
+            if (!loaded) return false
         }
         if (post) {
             episode.postValue(ep)
@@ -973,7 +1068,7 @@ class MediaDetailsViewModel : ViewModel() {
 
     private val mangaChapters =
         MutableLiveData<MutableMap<Int, MutableMap<String, MangaChapter>>>(null)
-    private val mangaLoaded = mutableMapOf<Int, MutableMap<String, MangaChapter>>()
+    private val mangaLoaded: MutableMap<Int, MutableMap<String, MangaChapter>> = ConcurrentHashMap()
     fun getMangaChapters(): LiveData<MutableMap<Int, MutableMap<String, MangaChapter>>> =
         mangaChapters
 
@@ -1019,20 +1114,81 @@ class MediaDetailsViewModel : ViewModel() {
 
     private val mangaChapter = MutableLiveData<MangaChapter?>(null)
     fun getMangaChapter(): LiveData<MangaChapter?> = mangaChapter
+
+    /** Forgets the last opened chapter (the reader re-opened with a new one). */
+    fun resetMangaChapter() {
+        mangaChapter.value = null
+    }
+    /** One page-list request per chapter at a time, shared by every caller (reader, preloads, dialog). */
+    private val chapterImageLoads = java.util.concurrent.ConcurrentHashMap<String, Deferred<Boolean>>()
+
     suspend fun loadMangaChapterImages(
         chapter: MangaChapter,
         selected: Selected,
         post: Boolean = true
     ): Boolean {
 
-        return tryWithSuspend(true) {
-            chapter.addImages(
-                mangaReadSources?.get(selected.sourceIndex)
-                    ?.loadImages(chapter.link, chapter.sChapter) ?: return@tryWithSuspend false
-            )
+        // Already loaded (ChapterLoaderDialog, chapter preloading): addImages() would ignore a
+        // second list anyway, so don't fetch the page list again (rate-limited sources took
+        // seconds to open the reader, and the re-post re-applied the reader settings).
+        if (hasUsablePages(chapter)) {
             if (post) mangaChapter.postValue(chapter)
+            return true
+        }
+        val ok = sharedChapterLoad("load", chapter, selected) {
+            val list = mangaReadSources?.get(selected.sourceIndex)
+                ?.loadImages(chapter.link, chapter.sChapter) ?: return@sharedChapterLoad false
+            chapter.addImages(list)
+            chapter.images().isNotEmpty()
+        }
+        if (ok && post) mangaChapter.postValue(chapter)
+        return ok
+    }
+
+    /**
+     * Fetches [chapter]'s page list again and replaces it (the source now returns a different
+     * number of pages, so index-by-index url refreshing would mix pages up). Not posted.
+     */
+    suspend fun reloadMangaChapterImages(chapter: MangaChapter, selected: Selected): Boolean =
+        sharedChapterLoad("reload", chapter, selected) {
+            val list = mangaReadSources?.get(selected.sourceIndex)
+                ?.loadImages(chapter.link, chapter.sChapter) ?: return@sharedChapterLoad false
+            if (list.isEmpty()) return@sharedChapterLoad false
+            chapter.replaceImages(list)
             true
-        } ?: false
+        }
+
+    private fun hasUsablePages(chapter: MangaChapter): Boolean {
+        val loaded = chapter.images()
+        return loaded.isNotEmpty() && loaded.all {
+            it.source != null || !it.url.url.startsWith("http") ||
+                ani.dantotsu.media.manga.MangaImageFetcher.imageDataFor(it, it.url.url) != null
+        }
+    }
+
+    private suspend fun sharedChapterLoad(
+        kind: String,
+        chapter: MangaChapter,
+        selected: Selected,
+        block: suspend () -> Boolean
+    ): Boolean {
+        val key = "$kind|${selected.sourceIndex}|${chapter.uniqueNumber()}|${chapter.link}"
+        // Atomic: a running load is shared, a finished one (success or failure) is replaced.
+        val load = chapterImageLoads.compute(key) { _, running ->
+            running?.takeIf { !it.isCompleted }
+                ?: viewModelScope.async(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    tryWithSuspend(true) { block() } ?: false
+                }
+        }!!
+        return try {
+            load.await()
+        } catch (e: CancellationException) {
+            // This caller went away (or the view model was cleared); the shared load is unaffected
+            // unless the view model's scope itself was cancelled.
+            throw e
+        } finally {
+            if (load.isCompleted) chapterImageLoads.remove(key, load)
+        }
     }
 
     fun loadTransformation(mangaImage: MangaImage, source: Int): BitmapTransformation? {

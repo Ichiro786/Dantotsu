@@ -20,6 +20,7 @@ import ani.dantotsu.R
 import ani.dantotsu.databinding.ItemChapterTransitionBinding
 import ani.dantotsu.media.manga.MangaCache
 import ani.dantotsu.media.manga.MangaChapter
+import ani.dantotsu.media.manga.MangaImageFetcher
 import ani.dantotsu.px
 import ani.dantotsu.settings.CurrentReaderSettings
 import ani.dantotsu.tryWithSuspend
@@ -103,6 +104,17 @@ abstract class BaseImageAdapter(
             is ReaderItem.Transition -> VIEW_TYPE_TRANSITION
             else -> VIEW_TYPE_IMAGE
         }
+    }
+
+    /** Laid-out main-axis size of each loaded page (continuous modes), keyed by [itemSizeKey]. */
+    protected val knownItemSize = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    // Keyed by chapter + page position, which never changes: urls could repeat across chapters
+    // (lazily resolved pages are keyed "page:<index>") and change when a page list is reloaded.
+    protected fun itemSizeKey(position: Int): String? = when (val item = items.getOrNull(position)) {
+        is ReaderItem.Page -> "${item.chapter.uniqueNumber()}#${item.pageNumber}"
+        is ReaderItem.DualPage -> "${item.chapter.uniqueNumber()}#d${item.pageNumber}"
+        else -> null
     }
 
     open fun appendChapter(nextChap: MangaChapter, afterNextChap: MangaChapter? = null) {}
@@ -268,12 +280,16 @@ abstract class BaseImageAdapter(
                     )
                 }
             }
+            // A page that was already laid out keeps its size on re-bind (recycling, scrolling
+            // back, notifyItemChanged): collapsing it to the 480dp placeholder and growing it again
+            // made continuous mode jump.
+            val known = itemSizeKey(position)?.let { knownItemSize[it] }
             view.updateLayoutParams {
                 if (settings.direction != CurrentReaderSettings.Directions.LEFT_TO_RIGHT && settings.direction != CurrentReaderSettings.Directions.RIGHT_TO_LEFT) {
                     width = ViewGroup.LayoutParams.MATCH_PARENT
-                    height = 480f.px
+                    height = known ?: 480f.px
                 } else {
-                    width = 480f.px
+                    width = known ?: 480f.px
                     height = ViewGroup.LayoutParams.MATCH_PARENT
                 }
             }
@@ -334,7 +350,7 @@ abstract class BaseImageAdapter(
                                     .skipMemoryCache(true)
                                     .diskCacheStrategy(DiskCacheStrategy.NONE)
                             } else {
-                                it.load(GlideUrl(link.url) { link.headers })
+                                it.load(GlideUrl(link.url) { MangaImageFetcher.validHeaders(link.headers) })
                             }
                         }
                         .let {
@@ -352,7 +368,8 @@ abstract class BaseImageAdapter(
 
         suspend fun Context.loadBitmap(
             link: FileUrl,
-            transforms: List<BitmapTransformation>
+            transforms: List<BitmapTransformation>,
+            image: MangaImage? = null
         ): Bitmap? {
             return tryWithSuspend {
                 val mangaCache = uy.kohesive.injekt.Injekt.get<MangaCache>()
@@ -391,17 +408,25 @@ abstract class BaseImageAdapter(
                                 contentResolver.openInputStream(Uri.parse(link.url))?.use { decodeWithLibvips(it) }
                             } catch (_: Exception) { null }
                         }
+                        MangaImageFetcher.isDataUri(link.url) -> {
+                            MangaImageFetcher.decodeDataUri(link.url)?.let { MangaImageFetcher.decodeBitmap(it) }
+                        }
                         else -> {
-                            val imageData = mangaCache.get(link.url)
+                            // The page's own source first (headers, cookies and interceptors of
+                            // the extension), then the URL-keyed cache entry.
+                            val imageData = MangaImageFetcher.imageDataFor(image, link.url)
                             val cachedBitmap = imageData?.fetchAndProcessImage(
                                 imageData.page,
                                 imageData.source
                             )
-                            cachedBitmap ?: run {
+                            val headers = MangaImageFetcher.validHeaders(link.headers)
+                            // A page with a source never falls back to a plain request: that skipped
+                            // the source's headers, rate limit and descramble interceptors.
+                            cachedBitmap ?: if (imageData != null || !link.url.startsWith("http")) null else run {
                                 val glideBitmap = try {
                                     Glide.with(this@loadBitmap)
                                         .asBitmap()
-                                        .load(GlideUrl(link.url) { link.headers })
+                                        .load(GlideUrl(link.url) { headers })
                                         .diskCacheStrategy(DiskCacheStrategy.DATA)
                                         .submit()
                                         .get()
@@ -413,10 +438,10 @@ abstract class BaseImageAdapter(
                                     try {
                                         val okHttpClient = uy.kohesive.injekt.Injekt.get<OkHttpClient>()
                                         val requestBuilder = Request.Builder().url(link.url)
-                                        link.headers.forEach { (k, v) -> requestBuilder.addHeader(k, v) }
+                                        headers.forEach { (k, v) -> requestBuilder.header(k, v) }
                                         okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
                                             if (response.isSuccessful) {
-                                                response.body?.byteStream()?.use { decodeWithLibvips(it) }
+                                                response.body.byteStream().use { decodeWithLibvips(it) }
                                             } else null
                                         }
                                     } catch (_: Exception) {
@@ -437,9 +462,8 @@ abstract class BaseImageAdapter(
                             .transform(*transforms.toTypedArray())
                             .submit()
                             .get()
-                        if (transformed != null && transformed != baseBitmap && !baseBitmap.isRecycled) {
-                            baseBitmap.recycle()
-                        }
+                        // Don't recycle baseBitmap: it may be owned by Glide's memory cache, and a
+                        // later request for the same page would get a recycled bitmap.
                         transformed ?: baseBitmap
                     }
 

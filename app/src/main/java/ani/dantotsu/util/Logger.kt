@@ -48,13 +48,14 @@ object Logger {
     }
 
     fun log(message: String) {
-        val trace = Thread.currentThread().stackTrace[3]
+        // capturing a stack trace is expensive: only do it when file logging is on
+        val trace = if (file != null) Thread.currentThread().stackTrace[3] else null
         loggerExecutor.execute {
             if (file == null) Log.d("Internal Logger", message)
             else {
-                val className = trace.className
-                val methodName = trace.methodName
-                val lineNumber = trace.lineNumber
+                val className = trace?.className
+                val methodName = trace?.methodName
+                val lineNumber = trace?.lineNumber
                 file?.appendText("date/time: ${Date()} | $className.$methodName($lineNumber)\n")
                 file?.appendText("message: $message\n-\n")
             }
@@ -62,13 +63,13 @@ object Logger {
     }
 
     fun log(level: Int, message: String, tag: String = "Internal Logger") {
-        val trace = Thread.currentThread().stackTrace[3]
+        val trace = if (file != null) Thread.currentThread().stackTrace[3] else null
         loggerExecutor.execute {
             if (file == null) Log.println(level, tag, message)
             else {
-                val className = trace.className
-                val methodName = trace.methodName
-                val lineNumber = trace.lineNumber
+                val className = trace?.className
+                val methodName = trace?.methodName
+                val lineNumber = trace?.lineNumber
                 file?.appendText("date/time: ${Date()} | $className.$methodName($lineNumber)\n")
                 file?.appendText("message: $message\n-\n")
             }
@@ -207,13 +208,17 @@ class FinalExceptionHandler : Thread.UncaughtExceptionHandler {
 
         if (App.instance?.applicationContext != null) {
             App.instance?.applicationContext?.let { ctx ->
-                val lastLoadedActivity = App.instance?.mFTActivityLifecycleCallbacks?.lastActivity
+                val callbacks = App.instance?.mFTActivityLifecycleCallbacks
+                val lastLoadedActivity = callbacks?.lastActivity
+                val resumedActivity = callbacks?.resumedActivity
 
                 // --- crash report (same as before) ---
                 val report = StringBuilder()
                 report.append(getDeviceAndAppInfo(ctx))
                 report.append("Thread: ${t.name}\n")
-                report.append("Activity: ${lastLoadedActivity}\n")
+                // The resumed one is what was on screen; the last created can be a background one.
+                report.append("Activity: ${resumedActivity ?: lastLoadedActivity}\n")
+                report.append("Last created activity: ${lastLoadedActivity}\n")
                 report.append("Exception: ${e.message}\n")
                 report.append("Stack trace:\n")
                 report.append(stackTraceString)

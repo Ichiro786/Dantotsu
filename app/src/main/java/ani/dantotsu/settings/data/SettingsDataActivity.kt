@@ -75,7 +75,7 @@ class SettingsDataActivity : AppCompatActivity() {
                 if (uri != null) {
                     try {
                         val jsonString =
-                            contentResolver.openInputStream(uri)?.readBytes()
+                            contentResolver.openInputStream(uri)?.use { it.readBytes() } // closed (fd leak)
                                 ?: throw Exception("Error reading file")
                         val name = DocumentFile.fromSingleUri(this, uri)?.name ?: "settings"
                         if (name.endsWith(".ani")) {
@@ -351,7 +351,7 @@ class SettingsDataActivity : AppCompatActivity() {
                 icon = R.drawable.backup_restore,
                 onClick = {
                     StoragePermissions.downloadsPermission(context)
-                    val exportableLocations = Location.entries.filter { it.exportable }
+                    val exportableLocations = Location.entries.filter { it.exportable && it != Location.Protected } // unencrypted file: never include tokens/app password
                     val timestampStr = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.getDefault()).format(Date())
                     savePrefsToDownloads(
                         "Dantotsu_${timestampStr}",

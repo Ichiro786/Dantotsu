@@ -1,6 +1,9 @@
 <resources xmlns:tools="http://schemas.android.com/tools" tools:locale="en-rUS">
 
     <bool name="leak_canary_allow_in_non_debuggable_build">true</bool>
+    <!-- installed manually in App.onCreate only when "Detect Memory Leaks" is on -->
+    <bool name="leak_canary_watcher_auto_install">false</bool>
+    <bool name="leak_canary_plumber_auto_install">false</bool>
     <bool name="leak_canary_add_launcher_icon">false</bool>
     <bool name="leak_canary_add_dynamic_shortcut">false</bool>
     <bool name="leak_canary_display_activity_enabled">false</bool>
@@ -184,6 +187,7 @@
     <string name="chaps">Chapters</string>
     <string name="chap">Chapter</string>
     <string name="wrong"><u>Wrong Title?</u></string>
+    <string name="extension_source_unavailable">This extension isn\'t available right now. It may have been uninstalled.</string>
     <string name="source_not_found">
         Nothing came up from this source.\n
         Let\'s look elsewhere.
@@ -293,6 +297,7 @@
 
     <string name="auto">Auto</string>
     <string name="auto_play_next_episode">Autoplay Next Episode</string>
+    <string name="use_cronet_player">Use Cronet (HTTP/3) for streams</string>
     <string name="auto_play_next_episode_info">Automatically disables if there is no interaction with player after 1 hour.</string>
     <string name="auto_skip_fillers">Auto Skip Fillers</string>
     <string name="auto_skip_fillers_info">Skips filler episodes when going to next episode.</string>
@@ -659,6 +664,7 @@
     <string name="ok">OK</string>
     <string name="reset">Reset</string>
     <string name="close">Close</string>
+    <string name="open_in_webview">Open in WebView</string>
     <string name="no_chapter">No Chapter</string>
     <string name="content_18">Turn on 18+ content from your Anilist settings</string>
     <string name="available">Available</string>
@@ -812,6 +818,8 @@
     <string name="use_custom_theme">Custom theme</string>
     <string name="use_unique_theme_for_each_item">Theme as Anime/Manga </string>
     <string name="oled_theme_variant">OLED theme variant</string>
+    <string name="frosted_nav_bar">Frosted navigation bar</string>
+    <string name="frosted_nav_bar_desc">Blurred, see-through glass behind the home navigation bar (Android 12+). Off uses the solid bar</string>
     <string name="use_system_font">Use device font</string>
     <string name="use_system_font_desc">Use the system font instead of the app\'s default font</string>
     <string name="download_wifi_only">Download on Wi-Fi Only</string>
@@ -1214,6 +1222,9 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="privacy_policy">Privacy Policy</string>
     <string name="privacy_policy_desc">Read our privacy policy</string>
     <string name="failed_to_load">Failed to load</string>
+    <string name="reader_page_failed">Couldn\'t load this page</string>
+    <string name="reader_retry">Retry</string>
+    <string name="reader_page_failed_tap_retry">Couldn\'t load page %1$d. Tap the page to retry</string>
     <string name="studios">Studios</string>
     <string name="next_chapter_prediction">Next Chapter Prediction</string>
     <string name="anime_adaptation">Anime Adaptation</string>
@@ -1403,6 +1414,7 @@ Non quae tempore quo provident laudantium qui illo dolor vel quia dolor et exerc
     <string name="transition_current">Current:</string>
     <string name="transition_read_previous">Read Previous Chapter</string>
     <string name="transition_no_previous">There\'s no previous chapter</string>
+    <string name="transition_load_failed">Couldn\'t load the chapter. Tap to retry</string>
 
     <!-- Download Resolution & Server Priority -->
     <string name="preferred_download_resolutions">Preferred Download Resolutions</string>

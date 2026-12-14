@@ -21,10 +21,14 @@ import ani.dantotsu.settings.saving.PrefName
 import com.bumptech.glide.load.resource.bitmap.BitmapTransformation
 import com.davemorrissey.labs.subscaleview.ImageSource
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
+import com.davemorrissey.labs.subscaleview.decoder.DecoderFactory
+import com.davemorrissey.labs.subscaleview.decoder.ImageRegionDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.withContext
 
 open class ImageAdapter(
@@ -93,7 +97,7 @@ open class ImageAdapter(
             transforms.add(RemoveBordersTransformation(false, settings.cropBorderThreshold))
         }
 
-        return activity.loadBitmap(link, transforms)
+        return activity.loadBitmap(link, transforms, pageItem.image)
     }
 
     override suspend fun loadImage(position: Int, parent: View): Boolean {
@@ -101,17 +105,32 @@ open class ImageAdapter(
             ?: return false
         val progress = parent.findViewById<View>(R.id.imgProgProgress) ?: return false
 
+        val errorView = parent.findViewById<View>(R.id.imgProgError)
+
+        // Captured now: a chapter prepended while this page loads shifts every position.
+        val sizeKey = itemSizeKey(position)
         parent.setTag(R.id.imgProgImageNoGestures, null)
         imageView.recycle()
         imageView.visibility = View.GONE
+        errorView?.visibility = View.GONE
         progress.visibility = View.VISIBLE
 
         var bitmap = loadBitmap(position, parent)
-        if (bitmap == null) {
+        if (bitmap == null && currentCoroutineContext().isActive) {
             delay(350)
             bitmap = loadBitmap(position, parent)
         }
         if (bitmap == null) {
+            // Every route failed: show a Retry instead of spinning forever.
+            if (currentCoroutineContext().isActive) {
+                progress.visibility = View.GONE
+                errorView?.visibility = View.VISIBLE
+                parent.findViewById<View>(R.id.imgProgRetry)?.setOnClickListener {
+                    val pos = (parent.parent as? RecyclerView)?.getChildAdapterPosition(parent)
+                        ?.takeIf { it != RecyclerView.NO_POSITION } ?: position
+                    activity.lifecycleScope.launch { loadImage(pos, parent) }
+                }
+            }
             return false
         }
 
@@ -130,10 +149,12 @@ open class ImageAdapter(
                     sHeight =
                         if (settings.wrapImages) bitmap.height else (sWidth * bitmap.height * 1f / bitmap.width).toInt()
                     height = sHeight
+                    sizeKey?.let { knownItemSize[it] = sHeight }
                 } else {
                     sWidth =
                         if (settings.wrapImages) bitmap.width else (sHeight * bitmap.width * 1f / bitmap.height).toInt()
                     width = sWidth
+                    sizeKey?.let { knownItemSize[it] = sWidth }
                 }
             }
 
@@ -165,7 +186,18 @@ open class ImageAdapter(
         }
 
         imageView.visibility = View.VISIBLE
-        imageView.setImage(ImageSource.cachedBitmap(bitmap))
+        if (TiledBitmapDecoder.needsTiling(bitmap)) {
+            // Taller/wider than a GPU texture can be: let SSIV draw it in tiles (see TiledBitmapDecoder).
+            val tileSource = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                withContext(Dispatchers.IO) { bitmap.copy(Bitmap.Config.ARGB_8888, false) } ?: bitmap
+            } else bitmap
+            if (!currentCoroutineContext().isActive) return false
+            imageView.setMaxTileSize(TiledBitmapDecoder.TILE_SIZE)
+            imageView.setRegionDecoderFactory(DecoderFactory<ImageRegionDecoder> { TiledBitmapDecoder() })
+            imageView.setImage(ImageSource.uri(TiledBitmapDecoder.register(tileSource)))
+        } else {
+            imageView.setImage(ImageSource.cachedBitmap(bitmap))
+        }
 
         val parentArea = sWidth * sHeight * 1f
         val bitmapArea = bitmap.width * bitmap.height * 1f

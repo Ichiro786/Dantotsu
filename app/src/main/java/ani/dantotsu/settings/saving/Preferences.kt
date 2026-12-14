@@ -95,6 +95,7 @@ enum class PrefName(val data: Pref) {
     AnimeDefaultView(Pref(Location.UI, Int::class, 0)),
     MangaDefaultView(Pref(Location.UI, Int::class, 0)),
     BlurBanners(Pref(Location.UI, Boolean::class, true)),
+    FrostedNavBar(Pref(Location.UI, Boolean::class, true)),
     BlurRadius(Pref(Location.UI, Float::class, 2f)),
     BlurSampling(Pref(Location.UI, Float::class, 2f)),
     ImmersiveMode(Pref(Location.UI, Boolean::class, false)),
@@ -132,6 +133,9 @@ enum class PrefName(val data: Pref) {
 
     //Player
     DefaultSpeed(Pref(Location.Player, Int::class, 5)),
+    // Opt-in: stream over Cronet (HTTP/3). Off: the extension source's OkHttp client, which
+    // carries its cookies, Cloudflare clearance and DoH (ISP DNS blocks).
+    UseCronet(Pref(Location.Player, Boolean::class, false)),
     CursedSpeeds(Pref(Location.Player, Boolean::class, false)),
     Resize(Pref(Location.Player, Int::class, 0)),
     Subtitles(Pref(Location.Player, Boolean::class, true)),

@@ -91,6 +91,7 @@ import ani.dantotsu.media.MediaDetailsViewModel
 import ani.dantotsu.media.MediaNameAdapter
 import ani.dantotsu.media.anime.player.CastScreenView
 import ani.dantotsu.media.anime.player.DantotsuPlayerManager
+import ani.dantotsu.media.anime.player.NextEpisodePreloader
 import ani.dantotsu.media.anime.player.PlayerAniSkipManager
 import ani.dantotsu.media.anime.player.PlayerCastManager
 import ani.dantotsu.media.anime.player.PlayerDiscordManager
@@ -122,7 +123,9 @@ import ani.dantotsu.util.Logger
 import ani.dantotsu.util.customAlertDialog
 import com.bumptech.glide.Glide
 import com.google.android.material.slider.Slider
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -220,10 +223,30 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
     private var playerErrorRetryCount = 0
     private var rotation = 0
     private var wasPlaying = false
+    // Whether playback should resume when the activity comes back to the foreground
+    private var resumeOnForeground = true
+    private var pausedInPip = false
+    // Instance copy of the static media so a new instance (singleTask relaunch) can't make
+    // this one save its position/progress under another show.
+    private var playerMedia: Media? = null
 
     private val handler = Handler(Looper.getMainLooper())
     val model: MediaDetailsViewModel by viewModels()
-    private val client = OkHttpClient()
+    // The app client (cookies, Cloudflare, DoH) for streams that don't come from an
+    // extension source; extension streams use their source's client.
+    private val client: OkHttpClient by lazy {
+        Injekt.get<eu.kanade.tachiyomi.network.NetworkHelper>().client
+    }
+
+    // extensions-lib 17 local HttpServer of the playing video (started/stopped by us)
+    private var httpServer: eu.kanade.tachiyomi.animesource.model.HttpServer? = null
+    private var httpServerFor: VideoExtractor? = null
+    private var httpServerFailedFor: VideoExtractor? = null
+    // stale-link refresh is tried once per extractor before it starts
+    private var staleCheckDoneFor: VideoExtractor? = null
+    // 401/403/410: re-resolve once, then the next best server, then the selector
+    private var linkRefreshTried = false
+    private val failedServers = mutableSetOf<String>()
 
     private val getContent = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         playerView.useController = true
@@ -286,11 +309,14 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         lateinit var media: Media
         var targetStartPosition: Long? = null
         private const val MAX_PLAYER_ERROR_RETRIES = 1
+        /** Extension stream links usually expire after ~30 min; refresh before that. */
+        private const val LINK_MAX_AGE_MS = 25 * 60 * 1000L
         const val ACTION_PIP_PREV_EP = "ani.dantotsu.PIP_PREV_EP"
         const val ACTION_PIP_REWIND = "ani.dantotsu.PIP_REWIND"
         const val ACTION_PIP_PLAY_PAUSE = "ani.dantotsu.PIP_PLAY_PAUSE"
         const val ACTION_PIP_SKIP = "ani.dantotsu.PIP_SKIP"
         const val ACTION_PIP_NEXT_EP = "ani.dantotsu.PIP_NEXT_EP"
+        private val playerCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 
     override fun onAttachedToWindow() {
@@ -317,6 +343,7 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
             finish()
             return
         }
+        playerMedia = media
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes.layoutInDisplayCutoutMode =
@@ -367,6 +394,7 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         playerManager = DantotsuPlayerManager(this, playerView, subtitleManager, client) { error ->
             onPlayerError(error)
         }
+        MediaDataSourceFactory.warmUpCronet(this)
         gestureManager = PlayerGestureManager(
             this, playerView, exoBrightnessCont, exoVolumeCont, exoBrightness, exoVolume,
             { playerManager.exoPlayer }, { playerManager.isInitialized }
@@ -379,6 +407,17 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         progressManager = PlayerProgressManager(
             this, model, { playerManager.exoPlayer }, { playerManager.isInitialized }
         )
+        progressManager.onNextEpisodePrefetched = { nextEp ->
+            // warm the cache with the start of the next episode on the same server
+            val serverName = media.selected?.server ?: extractor?.server?.name
+            val next = nextEp.extractors?.find { it.server.name == serverName }
+                ?: nextEp.extractors?.firstOrNull { it.isPreferred && !it.isPlaceholder && !it.needsResolve }
+                ?: nextEp.extractors?.firstOrNull { !it.isPlaceholder && !it.needsResolve }
+            val nextVideo = next?.videos?.firstOrNull()
+            if (next != null && nextVideo != null && !next.server.offline && !next.needsResolve) {
+                NextEpisodePreloader.preload(this, lifecycleScope, nextVideo, next.sourceClient, client)
+            }
+        }
         screenshotManager = PlayerScreenshotManager(this, playerView)
         exoScreenshot.setOnClickListener {
             val title = media.userPreferredName.ifBlank { media.mainName() }
@@ -728,7 +767,9 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
                     episodeTitle.setSelection(currentEpisodeIndex)
                 }
                 if (playerManager.isInitialized) {
-                    releasePlayer()
+                    // the player is kept and reused for the next episode/server
+                    stopForSwitch()
+                    if (!changingServer) failedServers.clear()
                     playbackPosition = if (changingServer) {
                         currentPos ?: PrefManager.getCustomVal("${media.id}_${epKey ?: ep.number}", 0L)
                     } else {
@@ -928,11 +969,17 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         list.add(media.id)
         PrefManager.setCustomVal("continueAnimeList", list)
 
-        lifecycleScope.launch(Dispatchers.IO) { extractor?.onVideoStopped(video) }
+        val ext = episode.extractors?.find { it.server.name == episode.selectedExtractor && !it.isPlaceholder }
+            ?: episode.extractors?.firstOrNull { it.isPreferred && !it.isPlaceholder && !it.needsResolve }
+            ?: episode.extractors?.firstOrNull { !it.isPlaceholder && !it.needsResolve }
+            ?: episode.extractors?.firstOrNull { !it.isPlaceholder } ?: return
+        if (prepareStreamAsync(ext)) return
 
-        val ext = episode.extractors?.find { it.server.name == episode.selectedExtractor }
-            ?: episode.extractors?.firstOrNull { it.isPreferred }
-            ?: episode.extractors?.firstOrNull() ?: return
+        val previousExtractor = extractor
+        val previousVideo = video
+        if (previousExtractor != null) {
+            lifecycleScope.launch(Dispatchers.IO) { previousExtractor.onVideoStopped(previousVideo) }
+        }
         extractor = ext
         video = ext.videos.getOrNull(episode.selectedVideo) ?: ext.videos.firstOrNull() ?: return
 
@@ -1027,7 +1074,11 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         val isLocalDash = StreamTypeDetector.isLocalDash(uri)
         val isLocalhostHls = StreamTypeDetector.isLocalhostHls(uri)
 
-        val mimeType = when {
+        // The extension's container hint (force_mpegts -> video/mp2t) describes the
+        // *segments*. It must never replace a manifest type: an HLS url played as a
+        // progressive TS file fails with ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+        // (Anikoto/MegaPlay marks every video force_mpegts).
+        val detectedMimeType = when {
             video?.format == VideoType.M3U8 ||
                     videoUrl.contains(".m3u8", ignoreCase = true) ||
                     videoUrl.contains("/m3u8", ignoreCase = true) ||
@@ -1055,6 +1106,11 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
                 }
             }
             else -> null
+        }
+        val mimeType = when (detectedMimeType) {
+            androidx.media3.common.MimeTypes.APPLICATION_M3U8,
+            androidx.media3.common.MimeTypes.APPLICATION_MPD -> detectedMimeType
+            else -> video?.mimeTypeHint ?: detectedMimeType
         }
 
         var offlineAudioUri: Uri? = null
@@ -1135,7 +1191,8 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         } ?: ext.audioTracks
 
         playerManager.buildMediaSource(
-            video!!, subConfigs, mimeType, downloadedMediaItem, mediaMetadata, playbackAudioTracks
+            video!!, subConfigs, mimeType, downloadedMediaItem, mediaMetadata, playbackAudioTracks,
+            sourceClient = ext.sourceClient
         )
 
         castManager.setupCastButton(
@@ -1264,7 +1321,7 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
             .coerceIn(0, speeds.size - 1)
         val currentSpeed = speeds[savedSpeedIndex]
 
-        val exo = playerManager.buildExoplayer(
+        val exo = playerManager.startPlayback(
             savedPosition,
             PlaybackParameters(currentSpeed),
             this
@@ -1310,7 +1367,131 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
             .build()
     }
 
+    /**
+     * Episode/server switch: save where we were and stop the current stream, but keep the
+     * player (startPlayback swaps the media source on the same instance).
+     */
+    private fun stopForSwitch() {
+        playerManager.exoPlayer?.let { p ->
+            isPlayerPlaying = p.playWhenReady
+            playbackPosition = p.currentPosition
+            p.stop()
+        }
+        customSubtitleView.text = ""
+        exoSubtitleView.setCues(emptyList())
+        progressManager.stopTracking()
+        discordManager.clear()
+        linkRefreshTried = false
+    }
+
+    private fun stopHttpServer() {
+        val server = httpServer ?: return
+        httpServer = null
+        httpServerFor = null
+        playerCleanupScope.launch { runCatching { server.stop() } }
+    }
+
+    /**
+     * Work that must happen before [ext] can be played and needs the network: resolving a
+     * server that was listed unresolved, refreshing links older than [LINK_MAX_AGE_MS] (a
+     * prefetched next episode, or a server list left open), and starting the extension's
+     * lib-17 HttpServer. Runs in the background and calls initPlayer again when done.
+     * Returns true when it took over.
+     */
+    private fun prepareStreamAsync(ext: VideoExtractor): Boolean {
+        if (httpServerFor != null && httpServerFor !== ext) stopHttpServer()
+        val needResolve = ext.needsResolve
+        val stale = staleCheckDoneFor !== ext && !ext.server.offline &&
+            ext.resolvedAtMs > 0 && java.lang.System.currentTimeMillis() - ext.resolvedAtMs > LINK_MAX_AGE_MS
+        val needServer = ext is ani.dantotsu.parsers.VideoServerPassthrough &&
+            httpServer == null && httpServerFailedFor !== ext && ext.usesHttpServer()
+        if (!needResolve && !stale && !needServer) return false
+        staleCheckDoneFor = ext
+        lifecycleScope.launch {
+            if (needResolve && ext is ani.dantotsu.parsers.VideoServerPassthrough) {
+                val ok = runCatching { ext.resolveNow() }.getOrDefault(false)
+                if (!ok) {
+                    if (!recoverWithNextServer(playbackPosition, ext)) {
+                        toast(getString(R.string.auto_select_server_error))
+                        sourceClick()
+                    }
+                    return@launch
+                }
+            }
+            if (stale) {
+                val ok = runCatching { withContext(Dispatchers.IO) { ext.refreshLinks() } }.getOrDefault(false)
+                Logger.log("Stream links older than ${LINK_MAX_AGE_MS / 60000} min, refreshed: $ok")
+            }
+            if (ext is ani.dantotsu.parsers.VideoServerPassthrough && httpServer == null && ext.usesHttpServer()) {
+                val server = ext.startHttpServer()
+                if (server == null) {
+                    httpServerFailedFor = ext
+                    toast("Couldn't start the extension's local server")
+                } else {
+                    httpServer = server
+                    httpServerFor = ext
+                }
+            }
+            if (!isDestroyed && !isFinishing) initPlayer()
+        }
+        return true
+    }
+
+    /** Plays the next best server of this episode at [positionMs]; false when none is left. */
+    private fun recoverWithNextServer(positionMs: Long, failed: VideoExtractor? = extractor): Boolean {
+        val current = failed
+        current?.let { failedServers.add(it.server.name) }
+        val candidates = episode.extractors?.filter {
+            it !== current && it.videos.isNotEmpty() && !it.isPlaceholder && it.server.name !in failedServers
+        }.orEmpty()
+        val next = candidates.firstOrNull { it.isPreferred && !it.needsResolve }
+            ?: candidates.firstOrNull { !it.needsResolve }
+            ?: candidates.firstOrNull()
+            ?: return false
+        Logger.log("Switching to next server: ${next.server.name}")
+        snackString("Trying ${next.server.name}", this)
+        episode.selectedExtractor = next.server.name
+        episode.selectedVideo = 0
+        playbackPosition = positionMs
+        linkRefreshTried = false
+        initPlayer()
+        return true
+    }
+
+    /**
+     * A 401/403/410 (or repeated HTTP errors) usually means the signed link expired. Fetch
+     * fresh links for the same server and quality and resume where we were; if that fails,
+     * fall through to the next best server, then the server selector.
+     */
+    private fun handleExpiredLink(positionMs: Long): Boolean {
+        val ext = extractor ?: return false
+        if (ext.server.offline) return false
+        if (linkRefreshTried) {
+            if (recoverWithNextServer(positionMs)) return true
+            return false
+        }
+        linkRefreshTried = true
+        lifecycleScope.launch {
+            val ok = runCatching { withContext(Dispatchers.IO) { ext.refreshLinks() } }.getOrDefault(false)
+            if (isDestroyed || isFinishing) return@launch
+            if (ok) {
+                Logger.log("Stream links refreshed after HTTP error, resuming at $positionMs")
+                if (httpServerFor === ext) stopHttpServer()
+                httpServerFailedFor = null
+                staleCheckDoneFor = ext
+                playbackPosition = positionMs
+                initPlayer()
+            } else if (!recoverWithNextServer(positionMs)) {
+                toast(getString(R.string.auto_select_server_error))
+                isPlayerPlaying = true
+                sourceClick()
+            }
+        }
+        return true
+    }
+
     private fun releasePlayer() {
+        stopHttpServer()
         playerManager.exoPlayer?.let { p ->
             isPlayerPlaying = p.playWhenReady
             playbackPosition = p.currentPosition
@@ -1449,6 +1630,7 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
     override fun onPlaybackStateChanged(playbackState: Int) {
         val player = playerManager.exoPlayer ?: return
         if (playbackState == ExoPlayer.STATE_READY) {
+            linkRefreshTried = false
             player.play()
             if (progressManager.episodeLength <= 0f && player.duration > 0) {
                 progressManager.episodeLength = player.duration.toFloat()
@@ -1563,7 +1745,11 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         aspectRatio = Rational(width, height)
         videoInfo.text = getString(R.string.video_quality, height)
 
-        if (player.duration < playbackPosition || playbackPosition > player.duration.toFloat() * 0.92) {
+        // Only an impossible start position is corrected here (it would end the episode at
+        // once and trigger autoplay). "Nearly finished" resume positions are already reset
+        // before the source is started (buildExoplayer), so the first frame never causes a
+        // second load from 0.
+        if (player.duration > 0 && playbackPosition >= player.duration) {
             playbackPosition = 0
             player.seekTo(0)
         }
@@ -1580,6 +1766,11 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
             PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED,
             PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE -> {
+                val httpCode = (cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode
+                val currentPos = if (playerManager.isInitialized) player?.currentPosition?.takeIf { it > 0 } ?: playbackPosition else playbackPosition
+                if (httpCode == 401 || httpCode == 403 || httpCode == 410) {
+                    if (handleExpiredLink(currentPos)) return
+                }
                 if (playerErrorRetryCount < MAX_PLAYER_ERROR_RETRIES) {
                     playerErrorRetryCount++
                     val savedPos = if (playerManager.isInitialized) player?.currentPosition?.takeIf { it > 0 } ?: playbackPosition else playbackPosition
@@ -1590,6 +1781,7 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
                     }
                 } else {
                     playerErrorRetryCount = 0
+                    if (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && handleExpiredLink(currentPos)) return
                     toast("Source Network Error: ${error.message}")
                     isPlayerPlaying = true
                     sourceClick()
@@ -1617,7 +1809,15 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
                 if (playerErrorRetryCount < MAX_PLAYER_ERROR_RETRIES) {
                     playerErrorRetryCount++
                     val savedPos = if (playerManager.isInitialized) player?.currentPosition?.takeIf { it > 0 } ?: playbackPosition else playbackPosition
-                    if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED && video != null && video!!.format == VideoType.CONTAINER && extractor != null) {
+                    val playedAsHls = playerManager.currentMediaItem?.localConfiguration?.mimeType ==
+                        androidx.media3.common.MimeTypes.APPLICATION_M3U8
+                    // Retry as HLS when the item was not played as HLS: a CONTAINER that is
+                    // really a playlist, or an M3U8 a container hint pushed onto the
+                    // progressive path.
+                    if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED && video != null &&
+                        !playedAsHls && (video!!.format == VideoType.CONTAINER || video!!.format == VideoType.M3U8) &&
+                        extractor != null && extractor?.server?.offline != true
+                    ) {
                         video = video!!.copy(format = VideoType.M3U8)
                         val ext = extractor!!
                         val subConfigs = subtitleManager.buildSubtitleConfigurations(
@@ -1625,7 +1825,8 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
                         )
                         playerManager.buildMediaSource(
                             video!!, subConfigs, androidx.media3.common.MimeTypes.APPLICATION_M3U8,
-                            null, null, ext.audioTracks
+                            null, null, ext.audioTracks,
+                            sourceClient = ext.sourceClient
                         )
                     }
                     val currentParams = playerManager.exoPlayer?.playbackParameters ?: PlaybackParameters(1f)
@@ -1897,17 +2098,27 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         orientationListener?.enable()
         hideSystemBarsExtendView()
         playerView.onResume()
-        playerView.useController = true
-        if (playerManager.isInitialized) {
+        playerView.useController = !(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode)
+        // Coming back from PiP: the player state already reflects what the user chose there.
+        if (playerManager.isInitialized && resumeOnForeground && !pausedInPip) {
             playerManager.exoPlayer?.play()
         }
+        pausedInPip = false
     }
 
     override fun onPause() {
         super.onPause()
         orientationListener?.disable()
+        // Entering PiP also calls onPause: keep playing and tracking in that case.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode) {
+            pausedInPip = true
+            return
+        }
         if (playerManager.isInitialized) {
-            playerManager.exoPlayer?.pause()
+            playerManager.exoPlayer?.let { p ->
+                resumeOnForeground = p.playWhenReady
+                p.pause()
+            }
         }
         playerView.onPause()
         aniSkipManager.stopTracking()
@@ -1916,8 +2127,15 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
 
     override fun onStop() {
         super.onStop()
+        val media = playerMedia ?: return
         if (playerManager.isInitialized) {
+            pausedInPip = false
             playerManager.exoPlayer?.let { p ->
+                if (p.playWhenReady) {
+                    // Closed from PiP / sent to background while playing
+                    resumeOnForeground = true
+                    p.pause()
+                }
                 val selEp = media.anime?.selectedEpisode
                 if (selEp != null) {
                     PrefManager.setCustomVal("${media.id}_${selEp}", p.currentPosition)
@@ -1941,10 +2159,19 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
     }
 
     override fun onDestroy() {
+        // onCreate bailed out early (e.g. restored after process death): nothing was set up.
+        if (!this::playerManager.isInitialized) {
+            super.onDestroy()
+            return
+        }
+        val media = playerMedia ?: ExoplayerView.media
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         orientationListener?.disable()
         orientationListener = null
-        lifecycleScope.launch(Dispatchers.IO) {
+        val extractor = extractor
+        val video = video
+        // lifecycleScope is already cancelled here, so run the cleanup on an app-wide scope.
+        playerCleanupScope.launch {
             try {
                 extractor?.onVideoStopped(video)
             } catch (_: Exception) {}
@@ -1962,6 +2189,7 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
         }
         aniSkipManager.stopTracking()
         progressManager.stopTracking()
+        NextEpisodePreloader.cancel()
         try {
             if (playerManager.isInitialized) {
                 progressManager.updateAniProgress()
@@ -1972,7 +2200,7 @@ class ExoplayerView : AppCompatActivity(), Player.Listener {
                 playerView.player = null
             }
         } catch (_: Exception) {}
-        castManager.release()
+        if (this::castManager.isInitialized) castManager.release()
         pipReceiver?.let {
             try {
                 unregisterReceiver(it)
