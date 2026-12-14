@@ -16,8 +16,8 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.media.MediaScannerConnection
-import androidx.media3.ui.PlayerView
 import ani.dantotsu.R
+import ani.dantotsu.media.anime.mpv.DantotsuPlayerView
 import ani.dantotsu.snackString
 import ani.dantotsu.toast
 import ani.dantotsu.util.Logger
@@ -29,7 +29,7 @@ import java.util.Locale
 
 class PlayerScreenshotManager(
     private val activity: Activity,
-    private val playerView: PlayerView
+    private val playerView: DantotsuPlayerView
 ) {
     fun takeScreenshot(
         animeTitle: String? = null,
@@ -45,7 +45,7 @@ class PlayerScreenshotManager(
 
         captureBitmap(surfaceView) { bitmap ->
             if (bitmap != null) {
-                val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                val timeStamp = ani.dantotsu.util.formatNow("yyyyMMdd_HHmmss", Locale.US)
                 val cleanTitle = animeTitle?.replace(Regex("[^a-zA-Z0-9.-]"), "_")?.take(30) ?: "Dantotsu"
                 val epSuffix = if (!episodeNum.isNullOrBlank()) "_EP$episodeNum" else ""
                 val fileName = "${cleanTitle}${epSuffix}_${timeStamp}.png"

@@ -1,20 +1,21 @@
 package ani.dantotsu.settings
 
+import ani.dantotsu.home.NotificationBadge
+import ani.dantotsu.ui.components.SheetSurface
+import androidx.compose.foundation.border
+import ani.dantotsu.ui.theme.padding
 import android.content.Intent
-import android.graphics.Color
-import android.os.Bundle
-import android.view.LayoutInflater
 import android.view.View
-import android.view.ViewGroup
+import android.os.Bundle
 import androidx.core.content.ContextCompat
-import androidx.core.view.isVisible
-import ani.dantotsu.BottomSheetDialogFragment
 import ani.dantotsu.MainActivity
 import ani.dantotsu.R
 import ani.dantotsu.Refresh
+import ani.dantotsu.connections.MediaServiceType
 import ani.dantotsu.connections.anilist.Anilist
+import ani.dantotsu.connections.comick.Comick
 import ani.dantotsu.connections.mal.MAL
-import ani.dantotsu.databinding.BottomSheetSettingsBinding
+import ani.dantotsu.connections.mangabaka.MangaBaka
 import ani.dantotsu.download.anime.OfflineAnimeFragment
 import ani.dantotsu.download.manga.OfflineMangaFragment
 import ani.dantotsu.getThemeColor
@@ -24,23 +25,60 @@ import ani.dantotsu.home.LoginFragment
 import ani.dantotsu.home.MangaFragment
 import ani.dantotsu.home.NoInternet
 import ani.dantotsu.incognitoNotification
-import ani.dantotsu.loadImage
 import ani.dantotsu.snackString
 import ani.dantotsu.offline.OfflineFragment
 import ani.dantotsu.profile.ProfileActivity
 import ani.dantotsu.profile.activity.FeedActivity
 import ani.dantotsu.profile.notification.NotificationActivity
-import ani.dantotsu.setSafeOnClickListener
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.startMainActivity
 import ani.dantotsu.openLinkInCustomTab
 import ani.dantotsu.util.customAlertDialog
 import eu.kanade.tachiyomi.util.system.getSerializableCompat
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import ani.dantotsu.ui.components.ComposeBottomSheetFragment
+import ani.dantotsu.ui.components.NetworkImage
+import ani.dantotsu.ui.theme.PoppinsFamily
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
-class SettingsDialogFragment : BottomSheetDialogFragment() {
-    private var _binding: BottomSheetSettingsBinding? = null
-    private val binding get() = _binding!!
+
+/** The account/quick-actions sheet opened from the home screens' avatar. */
+class SettingsDialogFragment : ComposeBottomSheetFragment() {
 
     private lateinit var pageType: PageType
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,195 +86,187 @@ class SettingsDialogFragment : BottomSheetDialogFragment() {
         pageType = arguments?.getSerializableCompat("pageType") as? PageType ?: PageType.HOME
     }
 
-    override fun onCreateView(
-        inflater: LayoutInflater,
-        container: ViewGroup?,
-        savedInstanceState: Bundle?
-    ): View {
-        _binding = BottomSheetSettingsBinding.inflate(inflater, container, false)
-        return binding.root
-    }
-
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        val window = dialog?.window
-        window?.statusBarColor = Color.CYAN
-        window?.navigationBarColor =
-            requireContext().getThemeColor(com.google.android.material.R.attr.colorSurface)
-        val isRescueModeEarly: Boolean = PrefManager.getVal(PrefName.RescueMode)
-        val notificationIcon = if (!isRescueModeEarly && Anilist.unreadNotificationCount > 0) {
-            R.drawable.ic_round_notifications_active_24
-        } else {
-            R.drawable.ic_round_notifications_none_24
-        }
-        binding.settingsNotification.setImageResource(notificationIcon)
-        if (isRescueModeEarly) binding.settingsNotification.visibility = View.GONE
-
-        if (Anilist.token != null) {
-            binding.settingsLogin.setText(R.string.logout)
-            binding.settingsLogin.setOnClickListener {
-                requireContext().customAlertDialog().apply {
-                    setTitle(R.string.logout)
-                    setMessage(R.string.logout_confirm)
-                    setPosButton(R.string.yes) {
-                        Anilist.removeSavedToken()
-                        startMainActivity(requireActivity())
-                    }
-                    setNegButton(R.string.no)
-                    show()
-                }
-            }
-            val isRescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
-            binding.settingsUsername.text = if (isRescueMode) MAL.username ?: "MAL User" else Anilist.username
-            binding.settingsUserAvatar.loadImage(if (isRescueMode) MAL.avatar else Anilist.avatar)
-        } else {
-            binding.settingsUsername.visibility = View.GONE
-            binding.settingsLogin.setText(R.string.login)
-            binding.settingsLogin.setOnClickListener {
-                dismiss()
-                Anilist.loginIntent(requireActivity())
-            }
-        }
-        val isRescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
-        binding.settingsNotificationCount.isVisible = !isRescueMode && Anilist.unreadNotificationCount > 0
-        binding.settingsNotificationCount.text = Anilist.unreadNotificationCount.toString()
-        if (isRescueMode) {
-            binding.settingsActivity.visibility = View.GONE
-        }
-        binding.settingsUserAvatar.setOnClickListener {
-            if (isRescueMode) {
-                val malUsername = MAL.username
-                if (!malUsername.isNullOrBlank()) {
-                    openLinkInCustomTab("https://myanimelist.net/profile/$malUsername")
-                } else {
-                    snackString(getString(R.string.rescue_mode_active))
-                }
-                return@setOnClickListener
-            }
-            ContextCompat.startActivity(
-                requireContext(), Intent(requireContext(), ProfileActivity::class.java)
-                    .putExtra("userId", Anilist.userid), null
-            )
-        }
-
-        binding.settingsIncognito.isChecked = PrefManager.getVal(PrefName.Incognito)
-        binding.settingsIncognito.setOnCheckedChangeListener { _, isChecked ->
-            // Added check to ensure fragment is still active before updating
-            if (isAdded) {
-                PrefManager.setVal(PrefName.Incognito, isChecked)
-                incognitoNotification(requireContext())
-            }
-        }
-
-        binding.settingsRescueMode.isChecked = PrefManager.getVal(PrefName.RescueMode)
-        binding.settingsRescueMode.setOnCheckedChangeListener { _, isChecked ->
-            PrefManager.setVal(PrefName.RescueMode, isChecked)
-            activity?.let { act ->
-                dismiss()
-                val intent = Intent(act, MainActivity::class.java)
-                intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                act.startActivity(intent)
-                act.overridePendingTransition(0, 0)
-                act.finish()
-                act.overridePendingTransition(0, 0)
-            }
-        }
-
-        binding.settingsExtensionSettings.setSafeOnClickListener {
-            startActivity(Intent(activity, ExtensionsActivity::class.java))
-            dismiss()
-        }
-
-        binding.settingsDownloadQueue.setSafeOnClickListener {
-            startActivity(Intent(activity, DownloadQueueActivity::class.java))
-            dismiss()
-        }
-
-        binding.settingsSettings.setSafeOnClickListener {
-            startActivity(Intent(activity, SettingsActivity::class.java))
-            dismiss()
-        }
-
-        binding.settingsActivity.setSafeOnClickListener {
-            if (PrefManager.getVal<Boolean>(PrefName.RescueMode)) {
-                snackString(getString(R.string.rescue_mode_active))
-                return@setSafeOnClickListener
-            }
-            startActivity(Intent(activity, FeedActivity::class.java))
-            dismiss()
-        }
-
-        binding.settingsNotification.setOnClickListener {
-            if (PrefManager.getVal<Boolean>(PrefName.RescueMode)) {
-                snackString(getString(R.string.rescue_mode_active))
-                return@setOnClickListener
-            }
-            startActivity(Intent(activity, NotificationActivity::class.java))
-            dismiss()
-        }
-        binding.settingsDownloads.isChecked = PrefManager.getVal(PrefName.OfflineMode)
-        binding.settingsDownloads.setOnCheckedChangeListener { _, isChecked ->
-            binding.root.postDelayed({
-                val currentActivity = activity
-                // Ensure fragment is added and activity is not null
-                if (currentActivity != null && isAdded) {
-                    when (pageType) {
-                        PageType.MANGA -> {
-                            val intent = Intent(currentActivity, NoInternet::class.java)
-                            intent.putExtra(
-                                "FRAGMENT_CLASS_NAME",
-                                OfflineMangaFragment::class.java.name
-                            )
-                            startActivity(intent)
-                        }
-
-                        PageType.ANIME -> {
-                            val intent = Intent(currentActivity, NoInternet::class.java)
-                            intent.putExtra(
-                                "FRAGMENT_CLASS_NAME",
-                                OfflineAnimeFragment::class.java.name
-                            )
-                            startActivity(intent)
-                        }
-
-                        PageType.HOME -> {
-                            val intent = Intent(currentActivity, NoInternet::class.java)
-                            intent.putExtra("FRAGMENT_CLASS_NAME", OfflineFragment::class.java.name)
-                            startActivity(intent)
-                        }
-
-                        PageType.OfflineMANGA -> {
-                            val intent = Intent(currentActivity, MainActivity::class.java)
-                            intent.putExtra("FRAGMENT_CLASS_NAME", MangaFragment::class.java.name)
-                            startActivity(intent)
-                        }
-
-                        PageType.OfflineHOME -> {
-                            val intent = Intent(currentActivity, MainActivity::class.java)
-                            intent.putExtra(
-                                "FRAGMENT_CLASS_NAME",
-                                if (Anilist.token != null) HomeFragment::class.java.name else LoginFragment::class.java.name
-                            )
-                            startActivity(intent)
-                        }
-
-                        PageType.OfflineANIME -> {
-                            val intent = Intent(currentActivity, MainActivity::class.java)
-                            intent.putExtra("FRAGMENT_CLASS_NAME", AnimeFragment::class.java.name)
-                            startActivity(intent)
-                        }
-                    }
-
-                    dismiss()
-                    PrefManager.setVal(PrefName.OfflineMode, isChecked)
-                }
-            }, 300)
+        dialog?.window?.apply {
+            statusBarColor = android.graphics.Color.CYAN
+            navigationBarColor = requireContext().getThemeColor(com.google.android.material.R.attr.colorSurface)
         }
     }
 
-    override fun onDestroyView() {
-        super.onDestroyView()
-        _binding = null
+    @Composable
+    override fun Content() {
+        // old bottom_sheet_background: the theme surface, not the window's background
+        SheetSurface(handle = false) { Body() }
+    }
+
+    @Composable
+    private fun Body() {
+        val service = remember { MediaServiceType.current() }
+        val isAnilist = service == MediaServiceType.ANILIST
+        val loggedIn = remember { isServiceLoggedIn(service) }
+        val unread = remember { if (isAnilist) Anilist.unreadNotificationCount else 0 }
+        var incognito by remember { mutableStateOf(PrefManager.getVal<Boolean>(PrefName.Incognito)) }
+        var offline by remember { mutableStateOf(PrefManager.getVal<Boolean>(PrefName.OfflineMode)) }
+        val scope = rememberCoroutineScope()
+        val serviceName = stringResource(
+            when (service) {
+                MediaServiceType.ANILIST -> R.string.anilist
+                MediaServiceType.MAL -> R.string.myanimelist
+                MediaServiceType.MANGABAKA -> R.string.mangabaka
+                MediaServiceType.COMICK -> R.string.comick
+            }
+        )
+        val serviceIcon = when (service) {
+            MediaServiceType.ANILIST -> R.drawable.ic_anilist
+            MediaServiceType.MAL -> R.drawable.ic_myanimelist
+            MediaServiceType.MANGABAKA -> R.drawable.ic_mangabaka
+            MediaServiceType.COMICK -> R.drawable.ic_comick
+        }
+        val card = colorResource(R.color.nav_bg_inv)
+
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            AccountHeader(service, loggedIn, unread, card)
+            MenuRow(R.drawable.ic_incognito_24, stringResource(R.string.incognito_mode), toggle = incognito) {
+                incognito = !incognito
+                PrefManager.setVal(PrefName.Incognito, incognito)
+                if (isAdded) incognitoNotification(requireContext())
+            }
+            MenuRow(serviceIcon, stringResource(R.string.switch_service_label, serviceName), tint = false) {
+                val act = activity ?: return@MenuRow
+                dismiss()
+                ServiceSwitcherDialog.show(act)
+            }
+            MenuRow(R.drawable.ic_download_24, stringResource(R.string.offline_mode), toggle = offline) {
+                offline = !offline
+                val checked = offline
+                scope.launch {
+                    delay(300)
+                    val currentActivity = activity
+                    if (currentActivity != null && isAdded) {
+                        startActivity(buildOfflineSwitchIntent(currentActivity))
+                        dismiss()
+                        PrefManager.setVal(PrefName.OfflineMode, checked)
+                    }
+                }
+            }
+            if (isAnilist) {
+                MenuRow(R.drawable.inbox_empty, stringResource(R.string.activities), tint = false) {
+                    if (PrefManager.getVal<Boolean>(PrefName.RescueMode)) {
+                        snackString(getString(R.string.rescue_mode_active))
+                        return@MenuRow
+                    }
+                    startActivity(Intent(activity, FeedActivity::class.java))
+                    dismiss()
+                }
+            }
+            MenuRow(R.drawable.ic_extension, stringResource(R.string.extension_settings), tint = false) {
+                startActivity(Intent(activity, ExtensionsActivity::class.java)); dismiss()
+            }
+            MenuRow(R.drawable.ic_download_24, stringResource(R.string.download_queue), tint = false) {
+                startActivity(Intent(activity, DownloadQueueActivity::class.java)); dismiss()
+            }
+            MenuRow(R.drawable.ic_round_groups_24, stringResource(R.string.watch_rooms), tint = false) {
+                startActivity(Intent(activity, ani.dantotsu.together.WatchRoomActivity::class.java)); dismiss()
+            }
+            MenuRow(R.drawable.ic_round_settings_24, stringResource(R.string.settings), tint = false, bottomGap = true) {
+                startActivity(Intent(activity, SettingsActivity::class.java)); dismiss()
+            }
+        }
+    }
+
+    @Composable
+    private fun AccountHeader(service: MediaServiceType, loggedIn: Boolean, unread: Int, card: Color) {
+        Row(Modifier.fillMaxWidth().padding(MaterialTheme.padding.medium)) {
+            Box(
+                Modifier.padding(MaterialTheme.padding.extraSmall).size(52.dp).clip(CircleShape).background(card)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape)
+                    .clickable { openActiveServiceProfile(service) },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (loggedIn) NetworkImage(serviceAvatarUrl(service), Modifier.size(52.dp))
+                else Icon(painterResource(R.drawable.ic_round_person_24), null, tint = MaterialTheme.colorScheme.onSurface)
+            }
+            Column(Modifier.weight(1f).padding(start = 16.dp).height(64.dp), verticalArrangement = Arrangement.Center) {
+                if (loggedIn) {
+                    Text(
+                        serviceDisplayName(service).orEmpty(),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 16.sp),
+                    )
+                }
+                Text(
+                    stringResource(if (loggedIn) R.string.logout else R.string.login),
+                    color = MaterialTheme.colorScheme.secondary,
+                    style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+                    modifier = Modifier.clickable {
+                        if (loggedIn) promptLogout(service) else { dismiss(); startServiceLogin(service) }
+                    }.padding(vertical = 4.dp),
+                )
+            }
+            if (service == MediaServiceType.ANILIST) NotificationBell(unread, card)
+        }
+    }
+
+    @Composable
+    private fun NotificationBell(unread: Int, card: Color) {
+        Box(Modifier.padding(top = 4.dp, end = 16.dp)) {
+            Box(
+                Modifier.size(52.dp).clip(CircleShape).background(card).clickable {
+                    if (PrefManager.getVal<Boolean>(PrefName.RescueMode)) {
+                        snackString(getString(R.string.rescue_mode_active))
+                    } else {
+                        startActivity(Intent(activity, NotificationActivity::class.java))
+                        dismiss()
+                    }
+                },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(
+                        if (unread > 0) R.drawable.ic_round_notifications_active_24
+                        else R.drawable.ic_round_notifications_none_24
+                    ),
+                    null,
+                    tint = colorResource(R.color.bg_opp),
+                )
+            }
+            if (unread > 0) NotificationBadge(unread, Modifier.align(Alignment.BottomEnd))
+        }
+    }
+
+    /** One 64dp menu line: icon, bold text and, for toggles, a switch. */
+    @Composable
+    private fun MenuRow(icon: Int, text: String, toggle: Boolean? = null, tint: Boolean = true, bottomGap: Boolean = false, onClick: () -> Unit) {
+        Row(
+            Modifier.fillMaxWidth().height(64.dp).clickable(onClick = onClick).padding(horizontal = 32.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val iconModifier = Modifier.padding(end = 16.dp).size(24.dp)
+            // MaterialButton's text-button style tints its icon with colorPrimary, so every row follows the theme
+            Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary, modifier = iconModifier)
+            Text(
+                text,
+                color = MaterialTheme.colorScheme.onBackground,
+                style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+                modifier = Modifier.weight(1f),
+            )
+            toggle?.let { Switch(checked = it, onCheckedChange = null, colors = ani.dantotsu.ui.components.switchColors()) }
+        }
+        if (bottomGap) Box(Modifier.height(16.dp))
+    }
+
+    private fun buildOfflineSwitchIntent(currentActivity: android.app.Activity): Intent {
+        val (targetClass, fragmentName) = when (pageType) {
+            PageType.MANGA -> NoInternet::class.java to OfflineMangaFragment::class.java.name
+            PageType.ANIME -> NoInternet::class.java to OfflineAnimeFragment::class.java.name
+            PageType.HOME -> NoInternet::class.java to OfflineFragment::class.java.name
+            PageType.OfflineMANGA -> MainActivity::class.java to MangaFragment::class.java.name
+            PageType.OfflineHOME -> MainActivity::class.java to
+                if (Anilist.token != null) HomeFragment::class.java.name else LoginFragment::class.java.name
+            PageType.OfflineANIME -> MainActivity::class.java to AnimeFragment::class.java.name
+        }
+        return Intent(currentActivity, targetClass).putExtra("FRAGMENT_CLASS_NAME", fragmentName)
     }
 
     companion object {
@@ -250,6 +280,72 @@ class SettingsDialogFragment : BottomSheetDialogFragment() {
             args.putSerializable("pageType", pageType)
             fragment.arguments = args
             return fragment
+        }
+    }
+
+    private fun isServiceLoggedIn(service: MediaServiceType): Boolean = when (service) {
+        MediaServiceType.ANILIST -> Anilist.token != null
+        MediaServiceType.MAL -> MAL.token != null
+        MediaServiceType.MANGABAKA -> MangaBaka.token != null
+        MediaServiceType.COMICK -> Comick.token != null
+    }
+
+    private fun serviceDisplayName(service: MediaServiceType): String? = when (service) {
+        MediaServiceType.ANILIST -> Anilist.username
+        MediaServiceType.MAL -> MAL.username ?: "MAL User"
+        MediaServiceType.MANGABAKA -> MangaBaka.username ?: "MangaBaka User"
+        MediaServiceType.COMICK -> Comick.username ?: "Comick User"
+    }
+
+    private fun serviceAvatarUrl(service: MediaServiceType): String? = when (service) {
+        MediaServiceType.ANILIST -> Anilist.avatar
+        MediaServiceType.MAL -> MAL.avatar
+        MediaServiceType.MANGABAKA -> MangaBaka.avatar
+        MediaServiceType.COMICK -> Comick.avatar
+    }
+
+    private fun promptLogout(service: MediaServiceType) {
+        requireContext().customAlertDialog().apply {
+            setTitle(R.string.logout)
+            setMessage(R.string.logout_confirm)
+            setPosButton(R.string.yes) {
+                when (service) {
+                    MediaServiceType.ANILIST -> Anilist.removeSavedToken()
+                    MediaServiceType.MAL -> MAL.removeSavedToken()
+                    MediaServiceType.MANGABAKA -> MangaBaka.removeSavedToken()
+                    MediaServiceType.COMICK -> Comick.removeSavedToken()
+                }
+                startMainActivity(requireActivity())
+            }
+            setNegButton(R.string.no)
+            show()
+        }
+    }
+
+    private fun startServiceLogin(service: MediaServiceType) {
+        val act = requireActivity()
+        when (service) {
+            MediaServiceType.ANILIST -> Anilist.loginIntent(act)
+            MediaServiceType.MAL -> MAL.loginIntent(act)
+            MediaServiceType.MANGABAKA -> MangaBaka.loginIntent(act)
+            MediaServiceType.COMICK -> Comick.loginIntent(act)
+        }
+    }
+
+    private fun openActiveServiceProfile(service: MediaServiceType) {
+        when (service) {
+            MediaServiceType.MAL -> MAL.username?.takeIf { it.isNotBlank() }?.let {
+                openLinkInCustomTab("https://myanimelist.net/profile/$it")
+            } ?: snackString(getString(R.string.not_signed_in))
+            MediaServiceType.MANGABAKA -> openLinkInCustomTab("https://mangabaka.org")
+            MediaServiceType.COMICK -> Comick.username?.takeIf { it.isNotBlank() }?.let {
+                openLinkInCustomTab(getString(R.string.comick_link, it))
+            } ?: snackString(getString(R.string.not_signed_in))
+            MediaServiceType.ANILIST -> ContextCompat.startActivity(
+                requireContext(),
+                Intent(requireContext(), ProfileActivity::class.java).putExtra("userId", Anilist.userid),
+                null
+            )
         }
     }
 }

@@ -1,5 +1,7 @@
 package ani.dantotsu.media.anime
 
+import ani.dantotsu.ui.components.fadeEdges
+import ani.dantotsu.ui.components.SheetSurface
 import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.ActivityNotFoundException
@@ -19,6 +21,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 //import androidx.compose.ui.geometry.isEmpty
 //import androidx.compose.ui.semantics.text
 import androidx.core.content.ContextCompat
+import androidx.core.view.doOnLayout
+import androidx.core.view.ViewCompat
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
 import androidx.fragment.app.activityViewModels
@@ -31,14 +35,16 @@ import androidx.recyclerview.widget.RecyclerView
 import ani.dantotsu.BottomSheetDialogFragment
 import ani.dantotsu.R
 import ani.dantotsu.addons.download.DownloadAddonManager
+import ani.dantotsu.torrent.TorrentLinks
 import ani.dantotsu.torrent.TorrentServerManager
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
 import ani.dantotsu.copyToClipboard
 import ani.dantotsu.currActivity
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import ani.dantotsu.ui.components.ComposeItemHolder
+import ani.dantotsu.ui.theme.DantotsuTheme
 import ani.dantotsu.currContext
-import ani.dantotsu.databinding.BottomSheetSelectorBinding
-import ani.dantotsu.databinding.ItemStreamBinding
-import ani.dantotsu.databinding.ItemUrlBinding
 import ani.dantotsu.download.DownloadedType
 import ani.dantotsu.download.video.Helper
 import ani.dantotsu.getThemeColor
@@ -47,6 +53,13 @@ import ani.dantotsu.media.Media
 import ani.dantotsu.media.MediaDetailsViewModel
 import ani.dantotsu.media.MediaType
 import ani.dantotsu.media.SubtitleDownloader
+import ani.dantotsu.media.anime.selector.ReleaseEpisode
+import ani.dantotsu.media.anime.selector.ReleaseFamily
+import ani.dantotsu.media.anime.selector.SourceMetaIcon
+import ani.dantotsu.media.anime.selector.SourcePresentationKind
+import ani.dantotsu.media.anime.selector.SourceRowSummarizer
+import ani.dantotsu.media.anime.selector.SourceRowViewModel
+import ani.dantotsu.media.anime.selector.SourceRowViewModelCache
 import ani.dantotsu.navBarHeight
 import ani.dantotsu.others.Download.download
 import ani.dantotsu.parsers.Subtitle
@@ -65,6 +78,7 @@ import ani.dantotsu.tryWith
 import ani.dantotsu.util.Logger
 import ani.dantotsu.util.customAlertDialog
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.DelicateCoroutinesApi
@@ -72,7 +86,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import tachiyomi.core.util.lang.launchIO
 import uy.kohesive.injekt.Injekt
@@ -81,14 +94,12 @@ import java.text.DecimalFormat
 
 
 class SelectorDialogFragment : BottomSheetDialogFragment() {
-    private var _binding: BottomSheetSelectorBinding? = null
-    private val binding get() = _binding!!
+    private val ui = SelectorUi()
     val model: MediaDetailsViewModel by activityViewModels()
     private var scope: CoroutineScope = lifecycleScope
     private var media: Media? = null
     private var episode: Episode? = null
     private var prevEpisode: String? = null
-    private var makeDefault = false
     private var selected: String? = null
     private var launch: Boolean? = null
     private var isDownloadMenu: Boolean? = null
@@ -111,12 +122,23 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        _binding = BottomSheetSelectorBinding.inflate(inflater, container, false)
+        // The loading code reads the recycler before the sheet is first composed, so it is created up front.
+        if (ui.recycler == null) ui.recycler = RecyclerView(requireContext()).apply { layoutManager = LinearLayoutManager(requireContext()); fadeEdges() }
+        val root = ComposeView(requireContext()).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                DantotsuTheme {
+                    SheetSurface(handle = false) {
+                        SelectorSheet(ui) { ui.recycler!!.also { (it.parent as? android.view.ViewGroup)?.removeView(it) } }
+                    }
+                }
+            }
+        }
         val window = dialog?.window
         window?.statusBarColor = Color.TRANSPARENT
         window?.navigationBarColor =
             requireContext().getThemeColor(com.google.android.material.R.attr.colorSurface)
-        return binding.root
+        return root
     }
 
     interface EpisodeDownloadListener {
@@ -133,32 +155,12 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
         }
     }
 
-    fun findBestVideoForDownload(
-        videos: List<Video>,
-        preferredResolutions: List<String>
-    ): Video? {
-        if (videos.isEmpty()) return null
-        val preferredVideo = videos.firstOrNull { it.preferred }
-        if (preferredVideo != null) return preferredVideo
-        if (preferredResolutions.isEmpty()) return videos.maxByOrNull { it.quality ?: 0 } ?: videos.first()
-
-        for (preferred in preferredResolutions) {
-            val resNumber = Regex("""\d+""").find(preferred)?.value?.toIntOrNull()
-            if (resNumber != null) {
-                val match = videos.firstOrNull { it.quality == resNumber }
-                if (match != null) return match
-            }
-            val cleanPreferred = preferred.lowercase().replace("p", "").trim()
-            val matchFallback = videos.firstOrNull { video ->
-                val note = video.extraNote?.lowercase() ?: ""
-                val url = video.file.url.lowercase()
-                note.contains(preferred.lowercase()) || note.contains(cleanPreferred) ||
-                        url.contains("${cleanPreferred}p") || url.contains(cleanPreferred)
-            }
-            if (matchFallback != null) return matchFallback
-        }
-
-        return videos.maxByOrNull { it.quality ?: 0 } ?: videos.first()
+    // Opens over the player, where the hidden system bars would make it slide in from the top.
+    override fun onStart() {
+        super.onStart()
+        dialog?.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+            // the behaviour installs the callback during the first layout, so remove it after that
+            ?.doOnLayout { ViewCompat.setWindowInsetsAnimationCallback(it, null) }
     }
 
     @SuppressLint("SetTextI18n")
@@ -168,487 +170,602 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
             media = m
             if (media != null && !loaded) {
                 loaded = true
+                onMediaLoaded()
+            }
+        }
+        super.onViewCreated(view, savedInstanceState)
+    }
 
-                fun fail(resId: Int){
-                    ContextCompat.getMainExecutor(context ?: currContext() ?: return).execute {
-                        snackString(getString(resId))
-                        tryWith {
-                            dismissAllowingStateLoss()
-                        }
-                    }
+    private fun onMediaLoaded() {
+        val currentEpisodes = episodes
+        if (currentEpisodes.isNullOrEmpty()) {
+            fail(R.string.empty_episodes_list)
+            return
+        }
+
+        if (isDownloadMenu == false) {
+            handleWatchMenu(currentEpisodes[0])
+        } else {
+            handleDownloadMenu(currentEpisodes)
+        }
+    }
+
+    private fun fail(resId: Int) {
+        val ctx = context ?: currContext() ?: return
+        ContextCompat.getMainExecutor(ctx).execute {
+            val msg = tryWith { getString(resId) } ?: tryWith { ctx.getString(resId) }
+            if (msg != null) snackString(msg)
+            tryWith {
+                if (isAdded) dismissAllowingStateLoss()
+            }
+        }
+    }
+
+    private fun initializeVideoServerSelector(
+        ep: Episode,
+        onEpisodeDownloadHandler: EpisodeDownloadHandler? = null
+    ) {
+        ui.recycler!!.adapter = null
+        ui.progress = true
+        ui.makeDefaultChecked = PrefManager.getVal(PrefName.MakeDefault)
+        ui.recycler!!.layoutManager =
+            LinearLayoutManager(
+                requireActivity(),
+                LinearLayoutManager.VERTICAL,
+                false
+            )
+        val adapter = ExtractorAdapter(onEpisodeDownloadHandler)
+        ui.recycler!!.adapter = adapter
+        if (!ep.allStreams) {
+            loadEpisodeStreamsDynamically(ep, adapter)
+        } else {
+            loadEpisodeStreamsStatically(ep, adapter)
+        }
+    }
+
+    private fun loadEpisodeStreamsDynamically(ep: Episode, adapter: ExtractorAdapter) {
+        ep.extractorCallback = { extractor ->
+            scope.launch(Dispatchers.Main) {
+                if (view == null || !isAdded) return@launch
+                adapter.add(extractor)
+                ui.progress = false
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            val sourceIndex = media?.selected?.sourceIndex ?: 0
+            model.loadEpisodeVideos(ep, sourceIndex, resolveLazily = isDownloadMenu != true)
+            withContext(Dispatchers.Main) {
+                if (view == null || !isAdded) return@withContext
+                ui.progress = false
+                if (adapter.itemCount == 0) {
+                    fail(R.string.stream_selection_empty)
                 }
+                if (model.watchSources?.isDownloadedSource(sourceIndex) == true) {
+                    adapter.performClick(0)
+                }
+            }
+        }
+    }
 
-                fun initializeVideoServerSelector(ep: Episode, onEpisodeDownloadHandler: EpisodeDownloadHandler? = null) {
-                    binding.selectorRecyclerView.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                        bottomMargin = navBarHeight
-                    }
-                    binding.selectorRecyclerView.adapter = null
-                    binding.selectorProgressBar.visibility = View.VISIBLE
-                    makeDefault = PrefManager.getVal(PrefName.MakeDefault)
-                    binding.selectorMakeDefault.isChecked = makeDefault
-                    binding.selectorMakeDefault.setOnClickListener {
-                        makeDefault = binding.selectorMakeDefault.isChecked
-                        PrefManager.setVal(PrefName.MakeDefault, makeDefault)
-                    }
-                    binding.selectorRecyclerView.layoutManager =
-                        LinearLayoutManager(
-                            requireActivity(),
-                            LinearLayoutManager.VERTICAL,
-                            false
-                        )
-                    val adapter = ExtractorAdapter(onEpisodeDownloadHandler)
-                    binding.selectorRecyclerView.adapter = adapter
-                    if (!ep.allStreams) {
-                        ep.extractorCallback = { extractor ->
-                            scope.launch(Dispatchers.Main) {
-                                if (_binding == null || !isAdded) return@launch
-                                adapter.add(extractor)
-                                binding.selectorProgressBar.visibility = View.GONE
-                            }
-                        }
-                        scope.launch(Dispatchers.IO) {
-                            model.loadEpisodeVideos(
-                                ep,
-                                media!!.selected!!.sourceIndex,
-                                resolveLazily = isDownloadMenu != true
-                            )
-                            withContext(Dispatchers.Main) {
-                                if (_binding == null || !isAdded) return@withContext
-                                binding.selectorProgressBar.visibility = View.GONE
-                                if (adapter.itemCount == 0) {
-                                    fail(R.string.stream_selection_empty)
-                                }
-                                if (model.watchSources!!.isDownloadedSource(media?.selected!!.sourceIndex)) {
-                                    adapter.performClick(0)
-                                }
-                            }
-                        }
+    private fun loadEpisodeStreamsStatically(ep: Episode, adapter: ExtractorAdapter) {
+        val epKey = media?.anime?.episodes?.getEpisodeKey(ep.number) ?: media?.anime?.selectedEpisode
+        if (epKey != null) {
+            media?.anime?.episodes?.set(epKey, ep)
+        }
+        adapter.addAll(ep.extractors)
+        if (ep.extractors?.isEmpty() == true) {
+            fail(R.string.stream_selection_empty)
+        }
+        val sourceIndex = media?.selected?.sourceIndex ?: 0
+        if (model.watchSources?.isDownloadedSource(sourceIndex) == true) {
+            adapter.performClick(0)
+        }
+        ui.progress = false
+    }
+
+    private fun autoSelectServerAndPlay(ep: Episode) {
+        ui.listVisible = false
+        ui.autoVisible = true
+        ui.autoText = getString(R.string.auto_select_server)
+        var isCancelled = false
+        ui.onCancel = {
+            isCancelled = true
+            ui.autoVisible = false
+            ui.listVisible = true
+            initializeVideoServerSelector(ep)
+        }
+
+        val sourceName = model.watchSources?.get(media?.selected?.sourceIndex ?: 0)?.name
+        val preferredResolutions = PrefManager.getPreferredDownloadResolutions(sourceName)
+
+        if (ep.allStreams) {
+            handleAutoSelectStatic(ep, preferredResolutions)
+        } else {
+            handleAutoSelectDynamic(ep, preferredResolutions) { isCancelled }
+        }
+    }
+
+    private fun selectAndStart(
+        ep: Episode,
+        chosenExtractor: VideoExtractor,
+        preferredResolutions: List<String>
+    ): Boolean {
+        val bestVideo = Helper.findBestVideoForDownload(chosenExtractor.videos, preferredResolutions) ?: return false
+        ep.selectedExtractor = chosenExtractor.server.name
+        ep.selectedVideo = chosenExtractor.videos.indexOf(bestVideo).takeIf { it >= 0 } ?: 0
+        val currentKey = media?.anime?.selectedEpisode ?: ep.number
+        media?.anime?.episodes?.let { map ->
+            val existing = map.getEpisode(currentKey)
+            if (existing != null && existing !== ep) {
+                existing.extractors = ep.extractors
+                existing.allStreams = ep.allStreams
+                existing.selectedExtractor = ep.selectedExtractor
+                existing.selectedVideo = ep.selectedVideo
+            } else {
+                map[currentKey] = ep
+            }
+        }
+        media?.let { startExoplayer(it) }
+        return true
+    }
+
+    private fun handleAutoSelectStatic(ep: Episode, preferredResolutions: List<String>) {
+        val extractors = ep.extractors ?: emptyList()
+        val validExtractor = extractors.firstOrNull { it.isPreferred && it.videos.isNotEmpty() }
+            ?: extractors.firstOrNull { it.videos.isNotEmpty() }
+        if (validExtractor != null && selectAndStart(ep, validExtractor, preferredResolutions)) {
+            return
+        }
+        ui.autoVisible = false
+        ui.listVisible = true
+        initializeVideoServerSelector(ep)
+    }
+
+    private fun handleAutoSelectDynamic(
+        ep: Episode,
+        preferredResolutions: List<String>,
+        isCancelled: () -> Boolean
+    ) {
+        var hasStarted = false
+        ep.extractorCallback = { extractor ->
+            scope.launch(Dispatchers.Main) {
+                if (view == null || !isAdded || isCancelled() || hasStarted) return@launch
+                if (extractor.videos.isNotEmpty() && extractor.isPreferred) {
+                    hasStarted = true
+                    selectAndStart(ep, extractor, preferredResolutions)
+                }
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            val sourceIndex = media?.selected?.sourceIndex ?: 0
+            model.loadEpisodeVideos(ep, sourceIndex, resolveLazily = isDownloadMenu != true)
+            withContext(Dispatchers.Main) {
+                if (view == null || !isAdded || isCancelled()) return@withContext
+                if (!hasStarted) {
+                    val valid = ep.extractors?.firstOrNull { it.isPreferred && it.videos.isNotEmpty() }
+                        ?: ep.extractors?.firstOrNull { it.videos.isNotEmpty() }
+                    if (valid != null) {
+                        hasStarted = true
+                        selectAndStart(ep, valid, preferredResolutions)
                     } else {
-                        val epKey = media?.anime?.episodes?.getEpisodeKey(ep.number) ?: media?.anime?.selectedEpisode
-                        if (epKey != null) {
-                            media!!.anime?.episodes?.set(epKey, ep)
-                        }
-                        adapter.addAll(ep.extractors)
-                        if (ep.extractors?.size == 0) {
-                            fail(R.string.stream_selection_empty)
-                        }
-                        if (model.watchSources!!.isDownloadedSource(media?.selected!!.sourceIndex)) {
-                            adapter.performClick(0)
-                        }
-                        binding.selectorProgressBar.visibility = View.GONE
-                    }
-                }
-
-                fun autoSelectServerAndPlay(ep: Episode) {
-                    binding.selectorListContainer.visibility = View.GONE
-                    binding.selectorAutoListContainer.visibility = View.VISIBLE
-                    binding.selectorAutoText.text = getString(R.string.auto_select_server)
-                    var isCancelled = false
-                    binding.selectorCancel.setOnClickListener {
-                        isCancelled = true
-                        binding.selectorAutoListContainer.visibility = View.GONE
-                        binding.selectorListContainer.visibility = View.VISIBLE
+                        ui.autoVisible = false
+                        ui.listVisible = true
                         initializeVideoServerSelector(ep)
-                    }
-
-                    val sourceName = model.watchSources?.get(media?.selected?.sourceIndex ?: 0)?.name
-                    val preferredResolutions = PrefManager.getPreferredDownloadResolutions(sourceName)
-
-                    fun selectAndStart(chosenExtractor: VideoExtractor): Boolean {
-                        val bestVideo = findBestVideoForDownload(chosenExtractor.videos, preferredResolutions) ?: return false
-                        ep.selectedExtractor = chosenExtractor.server.name
-                        ep.selectedVideo = chosenExtractor.videos.indexOf(bestVideo).takeIf { it >= 0 } ?: 0
-                        val currentKey = media!!.anime!!.selectedEpisode ?: ep.number
-                        media!!.anime!!.episodes?.getEpisode(currentKey)?.selectedExtractor = ep.selectedExtractor
-                        media!!.anime!!.episodes?.getEpisode(currentKey)?.selectedVideo = ep.selectedVideo
-                        startExoplayer(media!!)
-                        return true
-                    }
-
-                    if (ep.allStreams) {
-                        val extractors = ep.extractors ?: emptyList()
-                        val validExtractor = extractors.firstOrNull { it.isPreferred && it.videos.isNotEmpty() }
-                            ?: extractors.firstOrNull { it.videos.isNotEmpty() }
-                        if (validExtractor != null && selectAndStart(validExtractor)) {
-                            return
-                        } else {
-                            binding.selectorAutoListContainer.visibility = View.GONE
-                            binding.selectorListContainer.visibility = View.VISIBLE
-                            initializeVideoServerSelector(ep)
-                            return
-                        }
-                    }
-
-                    var hasStarted = false
-                    ep.extractorCallback = { extractor ->
-                        scope.launch(Dispatchers.Main) {
-                            if (_binding == null || !isAdded || isCancelled || hasStarted) return@launch
-                            if (extractor.videos.isNotEmpty() && extractor.isPreferred) {
-                                hasStarted = true
-                                selectAndStart(extractor)
-                            }
-                        }
-                    }
-                    scope.launch(Dispatchers.IO) {
-                        model.loadEpisodeVideos(
-                                ep,
-                                media!!.selected!!.sourceIndex,
-                                resolveLazily = isDownloadMenu != true
-                            )
-                        withContext(Dispatchers.Main) {
-                            if (_binding == null || !isAdded || isCancelled) return@withContext
-                            if (!hasStarted) {
-                                val valid = ep.extractors?.firstOrNull { it.isPreferred && it.videos.isNotEmpty() }
-                                    ?: ep.extractors?.firstOrNull { it.videos.isNotEmpty() }
-                                if (valid != null) {
-                                    hasStarted = true
-                                    selectAndStart(valid)
-                                } else {
-                                    binding.selectorAutoListContainer.visibility = View.GONE
-                                    binding.selectorListContainer.visibility = View.VISIBLE
-                                    initializeVideoServerSelector(ep)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                suspend fun loadEpisodeSingleServer(
-                    episodeName: String,
-                    selectedServerName: String,
-                    updateSelected: Boolean = true
-                ): Boolean{
-                    val ep = media?.anime?.episodes?.getEpisode(episodeName) ?: media?.anime?.episodes?.getEpisode(media?.anime?.selectedEpisode)
-                    if (ep == null) return false
-                    // batch loads run concurrently; they must not race on the shared field
-                    if (updateSelected) episode = ep
-
-                    var success = false
-                    scope.launch(Dispatchers.IO) {
-                        success = model.loadEpisodeSingleVideo(
-                            ep,
-                            media!!.selected!!,
-                            selectedServerName = selectedServerName
-                        )
-                    }.join()
-                    Log.d("AnimeDownloader", "Loading Episode Server State: $success")
-                    return success
-                }
-                fun startEpisodeDownload(episodeName: String, selectedServerName: String,
-                                         selectedSubtitles: MutableList<String>,
-                                         selectedAudioTracks: MutableList<String>){
-                    fun downloadUsingSingleServer(extractor: VideoExtractor, currentEp: Episode): Boolean {
-                        val sourceName = model.watchSources?.get(media?.selected?.sourceIndex ?: 0)?.name
-                        val preferredResolutions = PrefManager.getPreferredDownloadResolutions(sourceName)
-                        val autoPriority = PrefManager.getVal<Boolean>(PrefName.AutoSelectResolutionPriority)
-
-                        currentEp.selectedExtractor = extractor.server.name
-                        val bestVideo = if (autoPriority && extractor.videos.isNotEmpty()) {
-                            findBestVideoForDownload(extractor.videos, preferredResolutions)
-                        } else null
-
-                        val chosenVideoIndex = if (bestVideo != null) {
-                            extractor.videos.indexOf(bestVideo).takeIf { it >= 0 } ?: 0
-                        } else {
-                            if (currentEp.selectedVideo >= extractor.videos.size) 0 else currentEp.selectedVideo
-                        }
-                        currentEp.selectedVideo = chosenVideoIndex
-
-                        val epKey = media?.anime?.episodes?.getEpisodeKey(currentEp.number) ?: currentEp.number
-                        media?.anime?.episodes?.get(epKey)?.let { mapEp ->
-                            mapEp.selectedExtractor = extractor.server.name
-                            mapEp.selectedVideo = currentEp.selectedVideo
-                        }
-                        if ((PrefManager.getVal(PrefName.DownloadManager) as Int) != 0) {
-                            val act = activity ?: currActivity()
-                            if (act != null) {
-                                download(
-                                    act,
-                                    currentEp,
-                                    media!!.userPreferredName
-                                )
-                            }
-                        }
-                        else {
-                            val downloadAddonManager: DownloadAddonManager = Injekt.get()
-                            if (!downloadAddonManager.isAvailable()) {
-                                val context = context ?: currContext()
-                                // may be called from a background thread (batch download):
-                                // dialogs must be created on the main thread
-                                if (context != null) ContextCompat.getMainExecutor(context).execute {
-                                    context.customAlertDialog().apply {
-                                        setTitle(R.string.download_addon_not_installed)
-                                        setMessage(R.string.would_you_like_to_install)
-                                        setPosButton(R.string.yes) {
-                                            context.startActivity(
-                                                Intent(context, SettingsAddonActivity::class.java)
-                                            )
-                                        }
-                                        setNegButton(R.string.no) { }
-                                        show()
-                                    }
-                                }
-                                return false
-                            }
-                            val subtitles = extractor.subtitles
-                            val subtitlesToDownload: MutableList<Pair<String, String>> = mutableListOf()
-                            val embedUrl = extractor.server.embed.url
-                            val selectedVideoUrl = if (extractor.videos.isNotEmpty()) {
-                                if (currentEp.selectedVideo in extractor.videos.indices) extractor.videos[currentEp.selectedVideo].file.url else extractor.videos[0].file.url
-                            } else ""
-                            subtitles.forEach {
-                                if (it.language in selectedSubtitles) {
-                                    val resolvedUrl = ani.dantotsu.media.anime.player.PlayerSubtitleManager.resolveSubtitleUrl(
-                                        it.file.url, embedUrl, selectedVideoUrl
-                                    )
-                                    subtitlesToDownload.add(Pair(resolvedUrl, it.language))
-                                }
-                            }
-
-                            val audioTracks = extractor.audioTracks
-                            val audioTracksToDownload: MutableList<Pair<String, String>> = mutableListOf()
-                            audioTracks.forEach {
-                                if (it.lang in selectedAudioTracks) {
-                                    audioTracksToDownload.add(Pair(it.url, it.lang))
-                                }
-                            }
-
-                            val selectedVideo =
-                                if (extractor.videos.isNotEmpty()) {
-                                    if (currentEp.selectedVideo in extractor.videos.indices) extractor.videos[currentEp.selectedVideo] else extractor.videos[0]
-                                } else null
-                            val activity = activity ?: currActivity()
-                            selectedVideo?.file?.url?.let { url ->
-                                if (url.startsWith("magnet:") || url.endsWith(".torrent")) {
-                                    val torrentManager = Injekt.get<TorrentServerManager>()
-                                    if (!torrentManager.isAvailable()) {
-                                        toast(R.string.torrent_addon_not_available)
-                                        return false
-                                    }
-                                    runBlocking {
-                                        try {
-                                            withContext(Dispatchers.IO) {
-                                                torrentManager.activeTorrentHash?.let {
-                                                    torrentManager.removeTorrent(it)
-                                                }
-                                                val index = if (url.contains("index=")) {
-                                                    url.substringAfter("index=")
-                                                        .toIntOrNull() ?: 0
-                                                } else 0
-                                                Logger.log("Sending: ${url}, ${selectedVideo.quality}, $index")
-                                                val currentTorrent = torrentManager.addTorrent(
-                                                    url,
-                                                    selectedVideo.quality.toString(),
-                                                    "",
-                                                    "",
-                                                    false
-                                                )
-                                                torrentManager.activeTorrentHash =
-                                                    currentTorrent.hash
-
-                                                // Pre-buffer the first piece
-                                                torrentManager.prebuffer(currentTorrent.hash!!, index)
-
-                                                selectedVideo.file.url =
-                                                    torrentManager.getLink(currentTorrent, index)
-                                                Logger.log("Received: ${selectedVideo.file.url}")
-                                            }
-                                        } catch (e: Exception) {
-                                            Injekt.get<CrashlyticsInterface>()
-                                                .logException(e)
-                                            Logger.log(e)
-                                            toast("Error starting video: ${e.message}")
-                                            return@runBlocking
-                                        }
-                                    }
-                                }
-                            }
-                            val act = activity ?: currActivity()
-                            if (selectedVideo != null && act != null) {
-                                Helper.startAnimeDownloadService(
-                                    act,
-                                    media!!.mainName(),
-                                    currentEp.number,
-                                    selectedVideo,
-                                    subtitlesToDownload,
-                                    audioTracksToDownload,
-                                    media,
-                                    currentEp.thumb?.url ?: media!!.banner
-                                    ?: media!!.cover
-                                )
-                                val intent =
-                                    Intent(AnimeWatchFragment.ACTION_DOWNLOAD_STARTED).apply {
-                                        putExtra(
-                                            AnimeWatchFragment.EXTRA_EPISODE_NUMBER,
-                                            currentEp.number,
-                                        )
-                                        putExtra("mediaId", media?.id)
-                                    }
-                                act.sendBroadcast(intent.setPackage(act.packageName))
-                            } else if (selectedVideo == null) {
-                                snackString(R.string.no_video_selected)
-                            }
-                        }
-                        return true
-                    }
-
-                    val ep = media?.anime?.episodes?.getEpisode(episodeName) ?: media?.anime?.episodes?.get(episodeName)
-                    if (ep == null) {
-                        fail(R.string.auto_select_server_error)
-                        return
-                    }
-                    val epKey = media?.anime?.episodes?.getEpisodeKey(episodeName) ?: episodeName
-                    media?.anime?.selectedEpisode = epKey
-                    episode = ep
-
-                    Log.d("AnimeDownloader", "Downloading Episode: ${ep.number}, server: $selectedServerName")
-
-                    val selectedExtractor = ep.extractors?.find { it.server.name == selectedServerName }
-                    if (selectedExtractor == null)
-                        fail(R.string.auto_select_server_error)
-                    else {
-                        media!!.anime?.episodes?.set(epKey, ep)
-                        if(!downloadUsingSingleServer(selectedExtractor, ep))
-                            fail(R.string.auto_select_server_error)
-                    }
-                }
-
-                Log.d("AnimeDownloader", "Selected Server for watching: $selected")
-                if(episodes.isNullOrEmpty()){
-                    fail(R.string.empty_episodes_list)
-                }
-                if (isDownloadMenu == false) {
-                    val rawKey = episodes?.get(0)
-                    val ep = media?.anime?.episodes?.getEpisode(rawKey)
-                    val actualKey = media?.anime?.episodes?.getEpisodeKey(rawKey) ?: rawKey
-                    media?.anime?.selectedEpisode = actualKey
-                    episode = ep
-                    if (ep != null) {
-                        if (selected != null && media?.format != "LOCAL") {
-                            binding.selectorListContainer.visibility = View.GONE
-                            binding.selectorAutoListContainer.visibility = View.VISIBLE
-                            binding.selectorAutoText.text = selected
-                            binding.selectorCancel.setOnClickListener {
-                                media!!.selected!!.server = null
-                                model.saveSelected(media!!.id, media!!.selected!!)
-                                tryWith {
-                                    dismissAllowingStateLoss()
-                                }
-                            }
-
-                            fun failToList() {
-                                snackString(getString(R.string.auto_select_server_error))
-                                media!!.selected!!.server = null
-                                model.saveSelected(media!!.id, media!!.selected!!)
-                                binding.selectorAutoListContainer.visibility = View.GONE
-                                binding.selectorListContainer.visibility = View.VISIBLE
-                                initializeVideoServerSelector(ep)
-                            }
-
-                            fun load() {
-                                val matchedExtractor =
-                                    if (model.watchSources!!.isDownloadedSource(media!!.selected!!.sourceIndex)) {
-                                        ep.extractors?.firstOrNull()
-                                    } else {
-                                        ep.extractors?.find { it.server.name == selected }
-                                            ?: ep.extractors?.find { it.isPreferred }
-                                            ?: ep.extractors?.firstOrNull()
-                                    }
-
-                                val size = matchedExtractor?.videos?.size
-
-                                if (matchedExtractor != null && size != null && size > 0) {
-                                    val currentKey = media!!.anime!!.selectedEpisode ?: actualKey
-                                    media!!.anime!!.episodes?.getEpisode(currentKey)?.selectedExtractor = matchedExtractor.server.name
-                                    val chosenVideo = if (media!!.selected!!.video in 0 until size) media!!.selected!!.video else 0
-                                    media!!.anime!!.episodes?.getEpisode(currentKey)?.selectedVideo = chosenVideo
-                                    media!!.selected!!.server = matchedExtractor.server.name
-                                    model.saveSelected(media!!.id, media!!.selected!!)
-                                    startExoplayer(media!!)
-                                } else failToList()
-                            }
-
-                            val hasMatchingExtractor = ep.extractors?.any {
-                                it.server.name == selected || it.isPreferred
-                            } == true
-
-                            if (!hasMatchingExtractor) {
-                                scope.launch{
-                                    val success = withContext(Dispatchers.IO){
-                                        loadEpisodeSingleServer(ep.number, selected!!)
-                                    }
-                                    withContext(Dispatchers.Main) {
-                                        if (_binding == null || !isAdded) return@withContext
-                                        if (!success) {
-                                            failToList()
-                                        } else {
-                                            load()
-                                        }
-                                    }
-                                }
-                            } else load()
-                        }
-                        else if (PrefManager.getVal<Boolean>(PrefName.AutoSelectServer) && media?.format != "LOCAL" && isDownloadMenu != true) {
-                            autoSelectServerAndPlay(ep)
-                        }
-                        else
-                            initializeVideoServerSelector(ep)
-                    }
-                }
-                else {
-                    binding.selectorMakeDefault.visibility = View.GONE
-                    val rawKey = episodes?.get(0)
-                    val ep = media?.anime?.episodes?.getEpisode(rawKey)
-                    val actualKey = media?.anime?.episodes?.getEpisodeKey(rawKey) ?: rawKey
-                    media?.anime?.selectedEpisode = actualKey
-                    episode = ep
-
-                    if (ep != null) {
-                        val downloadHandler =
-                            EpisodeDownloadHandler(_onFinishingUserSelection = { selectedServerName,
-                                                                                 selectedSubtitles,
-                                                                                 selectedAudioTracks ->
-                                binding.selectorListContainer.visibility = View.GONE
-                                binding.selectorAutoListContainer.visibility = View.VISIBLE
-                                binding.selectorTitle.text = "Starting Download"
-                                binding.selectorAutoText.text =
-                                    "Starting download using server:\n$selectedServerName"
-                                binding.selectorCancel.visibility = View.GONE
-
-                                scope.launch(Dispatchers.IO) {
-                                    val currentEpisodes = episodes ?: return@launch
-                                    val serverSelectionTasks = mutableListOf<Deferred<Unit>>()
-                                    for (episodeName in currentEpisodes) {
-                                        // the first episode usually already has its servers (the user
-                                        // picked from them); load any episode that doesn't
-                                        val loadedEp = media?.anime?.episodes?.getEpisode(episodeName)
-                                        if (loadedEp?.extractors?.any { it.server.name == selectedServerName } == true) continue
-                                        // child of the fragment scope: cancelled with the dialog
-                                        serverSelectionTasks.add(async {
-                                            if(!loadEpisodeSingleServer(episodeName, selectedServerName, updateSelected = false)){
-                                                Log.d("AnimeDownloader", "Error loading server $selectedServerName for episode $episodeName")
-                                                fail(R.string.auto_select_server_error)
-                                            }
-                                        })
-                                    }
-                                    serverSelectionTasks.awaitAll()
-
-                                    for(episodeName in currentEpisodes){
-                                        startEpisodeDownload(episodeName, selectedServerName, selectedSubtitles, selectedAudioTracks)
-                                    }
-                                    withContext(Dispatchers.Main) {
-                                        tryWith{
-                                            dismissAllowingStateLoss()
-                                        }
-                                    }
-                                }
-                            })
-                        initializeVideoServerSelector(ep, downloadHandler)
                     }
                 }
             }
         }
-        super.onViewCreated(view, savedInstanceState)
+    }
+
+    private suspend fun loadEpisodeSingleServer(
+        episodeName: String,
+        selectedServerName: String,
+        updateSelected: Boolean = true,
+    ): Boolean {
+        val ep = media?.anime?.episodes?.getEpisode(episodeName)
+            ?: media?.anime?.episodes?.getEpisode(media?.anime?.selectedEpisode)
+            ?: return false
+        // batch loads run concurrently; they must not race on the shared field
+        if (updateSelected) episode = ep
+
+        val selectedMedia = media?.selected ?: return false
+        var success = false
+        scope.launch(Dispatchers.IO) {
+            success = model.loadEpisodeSingleVideo(
+                ep,
+                selectedMedia,
+                selectedServerName = selectedServerName
+            )
+        }.join()
+        Log.d("AnimeDownloader", "Loading Episode Server State: $success")
+        return success
+    }
+
+    private suspend fun startEpisodeDownload(
+        episodeName: String,
+        selectedServerName: String,
+        selectedSubtitles: MutableList<String>,
+        selectedAudioTracks: MutableList<String>
+    ) {
+        val ep = media?.anime?.episodes?.getEpisode(episodeName)
+            ?: media?.anime?.episodes?.get(episodeName)
+        if (ep == null) {
+            fail(R.string.auto_select_server_error)
+            return
+        }
+        val epKey = media?.anime?.episodes?.getEpisodeKey(episodeName) ?: episodeName
+        media?.anime?.selectedEpisode = epKey
+        episode = ep
+
+        Log.d("AnimeDownloader", "Downloading Episode: ${ep.number}, server: $selectedServerName")
+
+        val selectedExtractor = ep.extractors?.find { it.server.name == selectedServerName }
+        if (selectedExtractor == null) {
+            fail(R.string.auto_select_server_error)
+        } else {
+            media?.anime?.episodes?.set(epKey, ep)
+            if (!downloadUsingSingleServer(selectedExtractor, ep, selectedSubtitles, selectedAudioTracks)) {
+                fail(R.string.auto_select_server_error)
+            }
+        }
+    }
+
+    private suspend fun downloadUsingSingleServer(
+        extractor: VideoExtractor,
+        currentEp: Episode,
+        selectedSubtitles: MutableList<String>,
+        selectedAudioTracks: MutableList<String>
+    ): Boolean {
+        updateSelectedVideoForExtractor(extractor, currentEp)
+
+        if (PrefManager.getVal<Int>(PrefName.DownloadManager) != 0) {
+            val act = activity ?: currActivity()
+            if (act != null) {
+                withContext(Dispatchers.Main) {
+                    download(
+                        act,
+                        currentEp,
+                        media!!.userPreferredName
+                    )
+                }
+            }
+            return true
+        }
+
+        return executeAddonDownload(extractor, currentEp, selectedSubtitles, selectedAudioTracks)
+    }
+
+    private fun updateSelectedVideoForExtractor(extractor: VideoExtractor, currentEp: Episode) {
+        val sourceName = model.watchSources?.get(media?.selected?.sourceIndex ?: 0)?.name
+        val preferredResolutions = PrefManager.getPreferredDownloadResolutions(sourceName)
+        val autoPriority = PrefManager.getVal<Boolean>(PrefName.AutoSelectResolutionPriority)
+
+        currentEp.selectedExtractor = extractor.server.name
+        val bestVideo = if (autoPriority && extractor.videos.isNotEmpty()) {
+            Helper.findBestVideoForDownload(extractor.videos, preferredResolutions)
+        } else null
+
+        val chosenVideoIndex = if (bestVideo != null) {
+            extractor.videos.indexOf(bestVideo).takeIf { it >= 0 } ?: 0
+        } else {
+            if (currentEp.selectedVideo >= extractor.videos.size) 0 else currentEp.selectedVideo
+        }
+        currentEp.selectedVideo = chosenVideoIndex
+
+        val epKey = media?.anime?.episodes?.getEpisodeKey(currentEp.number) ?: currentEp.number
+        media?.anime?.episodes?.get(epKey)?.let { mapEp ->
+            mapEp.selectedExtractor = extractor.server.name
+            mapEp.selectedVideo = currentEp.selectedVideo
+        }
+    }
+
+    private suspend fun executeAddonDownload(
+        extractor: VideoExtractor,
+        currentEp: Episode,
+        selectedSubtitles: MutableList<String>,
+        selectedAudioTracks: MutableList<String>
+    ): Boolean {
+        val downloadAddonManager: DownloadAddonManager = Injekt.get()
+        if (!downloadAddonManager.isAvailable()) {
+            withContext(Dispatchers.Main) { showDownloadAddonNotInstalledDialog() }
+            return false
+        }
+        val subtitlesToDownload = collectSubtitlesToDownload(extractor, currentEp, selectedSubtitles)
+        val audioTracksToDownload = collectAudioTracksToDownload(extractor, selectedAudioTracks)
+
+        val selectedVideo = if (extractor.videos.isNotEmpty()) {
+            if (currentEp.selectedVideo in extractor.videos.indices) extractor.videos[currentEp.selectedVideo] else extractor.videos[0]
+        } else null
+
+        val videoToDownload = selectedVideo?.let { video ->
+            val url = video.file.url
+            if (url.startsWith("magnet:", ignoreCase = true) || url.endsWith(".torrent", ignoreCase = true)) {
+                prepareTorrentForDownload(url, video) ?: return false
+            } else {
+                video
+            }
+        }
+
+        withContext(Dispatchers.Main) {
+            val act = activity ?: currActivity()
+            if (videoToDownload != null && act != null) {
+                Helper.startAnimeDownloadService(
+                    act,
+                    media!!.mainName(),
+                    currentEp.number,
+                    videoToDownload,
+                    subtitlesToDownload,
+                    audioTracksToDownload,
+                    media,
+                    currentEp.thumb?.url ?: media!!.banner ?: media!!.cover
+                )
+                val intent = Intent(AnimeWatchFragment.ACTION_DOWNLOAD_STARTED).apply {
+                    putExtra(AnimeWatchFragment.EXTRA_EPISODE_NUMBER, currentEp.number)
+                    putExtra("mediaId", media?.id)
+                }
+                act.sendBroadcast(intent.setPackage(act.packageName))
+            } else if (videoToDownload == null) {
+                snackString(R.string.no_video_selected)
+            }
+        }
+        return true
+    }
+
+    private fun showDownloadAddonNotInstalledDialog() {
+        val ctx = context ?: currContext()
+        ctx?.customAlertDialog()?.apply {
+            setTitle(R.string.download_addon_not_installed)
+            setMessage(R.string.would_you_like_to_install)
+            setPosButton(R.string.yes) {
+                ctx.startActivity(Intent(ctx, SettingsAddonActivity::class.java))
+            }
+            setNegButton(R.string.no) { }
+            show()
+        }
+    }
+
+    private fun collectSubtitlesToDownload(
+        extractor: VideoExtractor,
+        currentEp: Episode,
+        selectedSubtitles: List<String>
+    ): MutableList<Pair<String, String>> {
+        val subtitlesToDownload: MutableList<Pair<String, String>> = mutableListOf()
+        val embedUrl = extractor.server.embed.url
+        val selectedVideoUrl = if (extractor.videos.isNotEmpty()) {
+            if (currentEp.selectedVideo in extractor.videos.indices) extractor.videos[currentEp.selectedVideo].file.url else extractor.videos[0].file.url
+        } else ""
+        extractor.subtitles.forEach {
+            if (it.language in selectedSubtitles) {
+                val resolvedUrl = ani.dantotsu.media.anime.player.PlayerSubtitleManager.resolveSubtitleUrl(
+                    it.file.url, embedUrl, selectedVideoUrl
+                )
+                subtitlesToDownload.add(Pair(resolvedUrl, it.language))
+            }
+        }
+        return subtitlesToDownload
+    }
+
+    private fun collectAudioTracksToDownload(
+        extractor: VideoExtractor,
+        selectedAudioTracks: List<String>
+    ): MutableList<Pair<String, String>> {
+        val audioTracksToDownload: MutableList<Pair<String, String>> = mutableListOf()
+        extractor.audioTracks.forEach {
+            if (it.lang in selectedAudioTracks) {
+                audioTracksToDownload.add(Pair(it.url, it.lang))
+            }
+        }
+        return audioTracksToDownload
+    }
+
+    private suspend fun prepareTorrentForDownload(url: String, selectedVideo: Video): Video? {
+        val torrentManager = Injekt.get<TorrentServerManager>()
+        if (!torrentManager.isAvailable()) {
+            withContext(Dispatchers.Main) { toast(R.string.torrent_addon_not_available) }
+            return null
+        }
+        return try {
+            withContext(Dispatchers.IO) {
+                ani.dantotsu.addons.torrent.TorrentServerService.start()
+                // keep the active torrent: it may still be playing
+                val index = TorrentLinks.fileIndex(url)
+                Logger.log("Sending: $url, ${selectedVideo.quality}, $index")
+                val currentTorrent = torrentManager.addTorrent(
+                    url,
+                    selectedVideo.quality.toString(),
+                    "",
+                    "",
+                    false
+                )
+                torrentManager.activeTorrentHash = currentTorrent.hash
+                torrentManager.prebuffer(currentTorrent.hash!!, index)
+                val link = torrentManager.getLink(currentTorrent, index)
+                Logger.log("Received: $link")
+                selectedVideo.copy(file = selectedVideo.file.copy(url = link))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Injekt.get<CrashlyticsInterface>().logException(e)
+            Logger.log(e)
+            withContext(Dispatchers.Main) { toast("Error starting video: ${e.message}") }
+            null
+        }
+    }
+
+    private fun handleWatchMenu(rawKey: String) {
+        val ep = media?.anime?.episodes?.getEpisode(rawKey)
+        val actualKey = media?.anime?.episodes?.getEpisodeKey(rawKey) ?: rawKey
+        media?.anime?.selectedEpisode = actualKey
+        episode = ep
+        if (ep == null) return
+
+        if (selected != null && media?.format != "LOCAL") {
+            handleSingleServerWatch(ep, actualKey)
+        } else if (PrefManager.getVal<Boolean>(PrefName.AutoSelectServer) && media?.format != "LOCAL") {
+            autoSelectServerAndPlay(ep)
+        } else {
+            initializeVideoServerSelector(ep)
+        }
+    }
+
+    private fun handleSingleServerWatch(ep: Episode, actualKey: String) {
+        val serverName = selected ?: return
+        ui.listVisible = false
+        ui.autoVisible = true
+        ui.autoText = ReleaseFamily.label(serverName) ?: serverName
+        ui.onCancel = {
+            media?.selected?.server = null
+            media?.let { m -> m.selected?.let { sel -> model.saveSelected(m.id, sel) } }
+            tryWith {
+                dismissAllowingStateLoss()
+            }
+        }
+
+        // The remembered name is last episode's release ("... S03E02 ..."): loading it by name could
+        // hand back that episode. Load the whole list instead and match by release group.
+        if (!ReleaseEpisode.fits(serverName, ep.number)) {
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    if (!ep.allStreams) model.loadEpisodeVideos(ep, media?.selected?.sourceIndex ?: return@withContext)
+                }
+                withContext(Dispatchers.Main) {
+                    if (view == null || !isAdded) return@withContext
+                    loadMatchedExtractorAndPlay(ep, actualKey, serverName)
+                }
+            }
+            return
+        }
+
+        val hasMatchingExtractor = ep.extractors?.any {
+            (it.server.name == serverName || it.isPreferred) && it.videos.isNotEmpty()
+        } == true
+
+        if (!hasMatchingExtractor) {
+            scope.launch {
+                val success = withContext(Dispatchers.IO) {
+                    loadEpisodeSingleServer(ep.number, serverName)
+                }
+                withContext(Dispatchers.Main) {
+                    if (view == null || !isAdded) return@withContext
+                    if (!success) {
+                        failToSelectorList(ep)
+                    } else {
+                        loadMatchedExtractorAndPlay(ep, actualKey, serverName)
+                    }
+                }
+            }
+        } else {
+            loadMatchedExtractorAndPlay(ep, actualKey, serverName)
+        }
+    }
+
+    private fun failToSelectorList(ep: Episode) {
+        val msg = tryWith { getString(R.string.auto_select_server_error) } ?: (context ?: currContext())?.getString(R.string.auto_select_server_error)
+        if (msg != null) snackString(msg)
+        media?.selected?.server = null
+        media?.let { m -> m.selected?.let { sel -> model.saveSelected(m.id, sel) } }
+        ui.autoVisible = false
+        ui.listVisible = true
+        initializeVideoServerSelector(ep)
+    }
+
+    private fun findMatchedExtractor(ep: Episode, sourceIndex: Int, serverName: String): VideoExtractor? {
+        // one snapshot: a preload on IO may still be adding servers to ep.extractors
+        // rows named for another episode (torrent lists carry neighbours) are never picked
+        val list = ep.extractors?.toList()?.filter { ReleaseEpisode.fits(it.server.name, ep.number) } ?: return null
+        return if (model.watchSources?.isDownloadedSource(sourceIndex) == true) {
+            list.firstOrNull()
+        } else {
+            list.find { it.server.name == serverName }
+                ?: ReleaseFamily.pick(serverName, list) { it.server.name }
+                ?: list.find { it.isPreferred }
+                ?: list.firstOrNull()
+        }
+    }
+
+    private fun loadMatchedExtractorAndPlay(ep: Episode, actualKey: String, serverName: String) {
+        val m = media ?: return
+        val sel = m.selected ?: return
+        val matchedExtractor = findMatchedExtractor(ep, sel.sourceIndex, serverName)
+
+        val size = matchedExtractor?.videos?.size
+        if (matchedExtractor != null && size != null && size > 0) {
+            val currentKey = m.anime?.selectedEpisode ?: actualKey
+            val chosenVideo = if (sel.video in 0 until size) sel.video else 0
+            ep.selectedExtractor = matchedExtractor.server.name
+            ep.selectedVideo = chosenVideo
+            m.anime?.episodes?.let { map ->
+                val existing = map.getEpisode(currentKey)
+                if (existing != null && existing !== ep) {
+                    existing.extractors = ep.extractors
+                    existing.allStreams = ep.allStreams
+                    existing.selectedExtractor = ep.selectedExtractor
+                    existing.selectedVideo = ep.selectedVideo
+                } else {
+                    map[currentKey] = ep
+                }
+            }
+            sel.server = matchedExtractor.server.name
+            model.saveSelected(m.id, sel)
+            startExoplayer(m)
+        } else {
+            failToSelectorList(ep)
+        }
+    }
+
+    private fun handleDownloadMenu(currentEpisodes: ArrayList<String>) {
+        ui.makeDefaultVisible = false
+        val rawKey = currentEpisodes[0]
+        val ep = media?.anime?.episodes?.getEpisode(rawKey)
+        val actualKey = media?.anime?.episodes?.getEpisodeKey(rawKey) ?: rawKey
+        media?.anime?.selectedEpisode = actualKey
+        episode = ep
+
+        if (ep != null) {
+            val downloadHandler =
+                EpisodeDownloadHandler { selectedServerName, selectedSubtitles, selectedAudioTracks ->
+                    startMultiEpisodeDownload(currentEpisodes, selectedServerName, selectedSubtitles, selectedAudioTracks)
+                }
+            initializeVideoServerSelector(ep, downloadHandler)
+        }
+    }
+
+    private fun startMultiEpisodeDownload(
+        currentEpisodes: ArrayList<String>,
+        selectedServerName: String,
+        selectedSubtitles: MutableList<String>,
+        selectedAudioTracks: MutableList<String>
+    ) {
+        ui.listVisible = false
+        ui.autoVisible = true
+        ui.title = "Starting Download"
+        ui.autoText =
+            "Starting download using server:\n$selectedServerName"
+        ui.cancelVisible = false
+
+        scope.launch(Dispatchers.IO) {
+            val serverSelectionTasks = mutableListOf<Deferred<Unit>>()
+            for (episodeName in currentEpisodes.drop(1)) {
+                // child of the fragment scope: cancelled with the dialog
+                serverSelectionTasks.add(async {
+                    if (!loadEpisodeSingleServer(episodeName, selectedServerName, updateSelected = false)) {
+                        Log.d("AnimeDownloader", "Error loading server $selectedServerName for episode $episodeName")
+                        fail(R.string.auto_select_server_error)
+                    }
+                })
+            }
+            serverSelectionTasks.awaitAll()
+
+            for (episodeName in currentEpisodes) {
+                startEpisodeDownload(episodeName, selectedServerName, selectedSubtitles, selectedAudioTracks)
+            }
+            withContext(Dispatchers.Main) {
+                tryWith {
+                    dismissAllowingStateLoss()
+                }
+            }
+        }
     }
 
     private val externalPlayerResult = registerForActivityResult(
@@ -688,7 +805,7 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
         val ep = episode ?: return false
         val chosen = ep.extractors?.find { it.server.name == ep.selectedExtractor } ?: return false
         if (chosen !is LazyHosterExtractor && !chosen.needsResolve) return false
-        _binding?.selectorProgressBar?.visibility = View.VISIBLE
+        ui.progress = true
         scope.launch {
             val replacement: List<VideoExtractor> = withContext(Dispatchers.IO) {
                 try {
@@ -704,10 +821,10 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
                     emptyList()
                 }
             }
-            if (_binding == null || !isAdded) return@launch
-            binding.selectorProgressBar.visibility = View.GONE
+            if (view == null || !isAdded) return@launch
+            ui.progress = false
             val list = ep.extractors
-            val adapter = binding.selectorRecyclerView.adapter as? ExtractorAdapter
+            val adapter = ui.recycler?.adapter as? ExtractorAdapter
             if (chosen is LazyHosterExtractor && list != null) {
                 val idx = list.indexOf(chosen)
                 if (idx >= 0) {
@@ -755,114 +872,100 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
             ?: candidates.firstOrNull()
     }
 
+    private fun isTorrentUrl(url: String, ep: Episode): Boolean =
+        url.startsWith("magnet:", ignoreCase = true) ||
+                url.endsWith(".torrent", ignoreCase = true) ||
+                // Only our own torrent server links count on loopback: extensions such as Anikage,
+                // Miruro and AniNeko proxy their streams through 127.0.0.1 too ("/proxy/...?url=").
+                (ani.dantotsu.parsers.StreamTypeDetector.isLocalhostUrl(url) &&
+                    url.contains("/stream") && url.contains("hash=")) ||
+                ep.extra?.containsKey("torrentHash") == true
+
     @OptIn(DelicateCoroutinesApi::class)
     @SuppressLint("UnsafeOptInUsageError")
     fun startExoplayer(media: Media) {
-        if (!isAdded || _binding == null) return
+        if (!isAdded || view == null) return
         if (prepareSelected(media)) return
         prevEpisode = null
 
-        episode?.let { ep ->
-            val video = ep.extractors?.find {
-                it.server.name == ep.selectedExtractor
-            }?.videos?.getOrNull(ep.selectedVideo)
-            video?.file?.url?.let { url ->
-                // Only our own torrent server links count as torrents on loopback: extensions
-                // such as Anikage, Miruro and AniNeko serve their streams through a local
-                // proxy on 127.0.0.1 too ("/proxy/...?url="), which used to start the
-                // torrent engine and fail.
-                val isOwnTorrentLink = ani.dantotsu.parsers.StreamTypeDetector.isLocalhostUrl(url) &&
-                        url.contains("/stream") && url.contains("hash=")
-                val isTorrent = url.startsWith("magnet:") || url.endsWith(".torrent") ||
-                        isOwnTorrentLink || ep.extra?.containsKey("torrentHash") == true
-                if (isTorrent) {
-                    val torrentManager = Injekt.get<TorrentServerManager>()
-                    if (torrentManager.isAvailable()) {
-                        val activity = activity ?: currActivity()
-                        launchIO {
-                            try {
-                                ani.dantotsu.addons.torrent.TorrentServerService.start()
-                                torrentManager.start()
-                                val torrentHash = ep.extra?.get("torrentHash")
-                                    ?: (if (url.contains("hash=")) url.substringAfter("hash=").substringBefore("&") else null)
-                                val explicitIndex = ep.extra?.get("fileId")?.toIntOrNull()
-                                    ?: (if (url.contains("index=")) url.substringAfter("index=").substringBefore("&").toIntOrNull() else null)
+        val ep = episode
+        val video = ep?.extractors?.find {
+            it.server.name == ep.selectedExtractor
+        }?.videos?.getOrNull(ep.selectedVideo)
+        val url = video?.file?.url
 
-                                if (torrentHash != null) {
-                                    val index = explicitIndex ?: 0
-                                    torrentManager.activeTorrentHash = torrentHash
-                                    torrentManager.prebuffer(torrentHash, index)
-                                } else if (url.startsWith("magnet:") || url.endsWith(".torrent")) {
-                                    torrentManager.activeTorrentHash?.let {
-                                        torrentManager.removeTorrent(it)
-                                    }
-                                    val currentTorrent = torrentManager.addTorrent(
-                                        url, video.quality.toString(), "", "", false
-                                    )
-                                    // no file index (batch torrent without fileIdx): play the
-                                    // largest video file, not file 0 (often a sample/NFO)
-                                    val index = explicitIndex ?: torrentManager.bestVideoFileIndex(currentTorrent)
-                                    torrentManager.activeTorrentHash = currentTorrent.hash
-                                    torrentManager.prebuffer(currentTorrent.hash!!, index)
-                                    video.file.url = torrentManager.getLink(currentTorrent, index)
-                                }
+        if (ep != null && video != null && url != null && isTorrentUrl(url, ep)) {
+            if (handleTorrentPlayback(ep, video, url, media)) {
+                return
+            }
+            if (url.startsWith("magnet:", ignoreCase = true)) {
+                launchExternalMagnetPlayer(ep, video)
+                return
+            }
+        }
 
-                                if (launch == true) {
-                                    Intent(activity, ExoplayerView::class.java).apply {
-                                        ExoplayerView.media = media
-                                        ExoplayerView.initialized = true
-                                        startActivity(this)
-                                    }
-                                } else {
-                                    val epKey = media.anime?.selectedEpisode
-                                    val targetEp = media.anime?.episodes?.getEpisode(epKey) ?: ep
-                                    if (targetEp != null) {
-                                        model.setEpisode(targetEp, "startExo no launch")
-                                    }
-                                }
-                                dismissAllowingStateLoss()
-                            } catch (e: Exception) {
-                                Injekt.get<CrashlyticsInterface>().logException(e)
-                                Logger.log(e)
-                                toast("Error starting video: ${e.message}")
-                                dismissAllowingStateLoss()
-                            }
-                        }
-                        return
-                    }
-                } else if (url.startsWith("magnet:")) {
-                    try {
-                        externalPlayerResult.launch(exportMagnetIntent(ep, video))
-                    } catch (e: ActivityNotFoundException) {
-                        val amnis = "com.amnis"
-                        try {
-                            startActivity(
-                                Intent(
-                                    Intent.ACTION_VIEW,
-                                    Uri.parse("market://details?id=$amnis")
-                                )
-                            )
-                            dismissAllowingStateLoss()
-                        } catch (e: ActivityNotFoundException) {
-                            startActivity(
-                                Intent(
-                                    Intent.ACTION_VIEW,
-                                    Uri.parse("https://play.google.com/store/apps/details?id=$amnis")
-                                )
-                            )
-                        }
-                    }
-                    return
+        launchDefaultExoplayer(media)
+    }
+
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun handleTorrentPlayback(ep: Episode, video: Video, url: String, media: Media): Boolean {
+        val torrentManager = Injekt.get<TorrentServerManager>()
+        if (!torrentManager.isAvailable()) return false
+
+        val index = ep.extra?.get("fileId")?.toIntOrNull()
+            ?: TorrentLinks.fileIndex(url)
+
+        ani.dantotsu.addons.torrent.TorrentServerService.start()
+        if (url.startsWith("magnet:", ignoreCase = true)) {
+            launchIO {
+                try {
+                    torrentManager.startMagnetForStream(url, index)
+                } catch (e: Exception) {
+                    Injekt.get<CrashlyticsInterface>().logException(e)
+                    Logger.log(e)
                 }
             }
         }
 
+        launchDefaultExoplayer(media)
+        return true
+    }
+
+    private fun launchExternalMagnetPlayer(ep: Episode, video: Video) {
+        try {
+            externalPlayerResult.launch(exportMagnetIntent(ep, video))
+        } catch (e: ActivityNotFoundException) {
+            val amnis = "com.amnis"
+            try {
+                startActivity(
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("market://details?id=$amnis")
+                    )
+                )
+                dismissAllowingStateLoss()
+            } catch (e: ActivityNotFoundException) {
+                startActivity(
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://play.google.com/store/apps/details?id=$amnis")
+                    )
+                )
+            }
+        }
+    }
+
+    private fun launchDefaultExoplayer(media: Media) {
         dismissAllowingStateLoss()
-        if (launch!!) {
+        if (launch == true) {
             stopAddingToList()
-            val intent = Intent(activity, ExoplayerView::class.java)
-            ExoplayerView.media = media
-            ExoplayerView.initialized = true
+            val detailsAct = activity as? ani.dantotsu.media.MediaDetailsActivity
+            if (detailsAct?.startCompactPlayback(media) == true) {
+                return
+            }
+            val intent = Intent(activity, MpvPlayerActivity::class.java)
+            MpvPlayerActivity.media = media
+            MpvPlayerActivity.initialized = true
             startActivity(intent)
         } else {
             val epKey = media.anime?.selectedEpisode
@@ -884,21 +987,29 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
         RecyclerView.Adapter<ExtractorAdapter.StreamViewHolder>() {
         val links = mutableListOf<VideoExtractor>()
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): StreamViewHolder =
-            StreamViewHolder(
-                ItemStreamBinding.inflate(
-                    LayoutInflater.from(parent.context),
-                    parent,
-                    false
-                )
-            )
+            parent.context.let { context ->
+                // item_stream: each extractor's rows sat in one 16dp-rounded card with 8dp around it
+                val density = context.resources.displayMetrics.density
+                val recycler = RecyclerView(context).apply {
+                    layoutManager = LinearLayoutManager(context)
+                    isNestedScrollingEnabled = false
+                }
+                val card = androidx.cardview.widget.CardView(context).apply {
+                    radius = 16 * density
+                    addView(recycler)
+                }
+                val root = android.widget.FrameLayout(context).apply {
+                    val pad = (8 * density).toInt()
+                    setPadding(pad, pad, pad, pad)
+                    layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    addView(card)
+                }
+                StreamViewHolder(root, recycler)
+            }
 
         override fun onBindViewHolder(holder: StreamViewHolder, position: Int) {
             val extractor = links.getOrNull(position) ?: return
-            holder.binding.streamName.text = ""//extractor.server.name
-            holder.binding.streamName.visibility = View.GONE
-
-            holder.binding.streamRecyclerView.layoutManager = LinearLayoutManager(requireContext())
-            holder.binding.streamRecyclerView.adapter = VideoAdapter(extractor, onEpisodeDownloadHandler)
+            holder.recycler.adapter = VideoAdapter(extractor, onEpisodeDownloadHandler)
         }
 
         override fun getItemCount(): Int = links.size
@@ -975,70 +1086,338 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
             }
         }
 
-        private inner class StreamViewHolder(val binding: ItemStreamBinding) :
-            RecyclerView.ViewHolder(binding.root)
+        private inner class StreamViewHolder(root: View, val recycler: RecyclerView) :
+            RecyclerView.ViewHolder(root)
     }
 
     private inner class VideoAdapter(private val extractor: VideoExtractor,private val onEpisodeDownloadHandler: EpisodeDownloadHandler?) :
-        RecyclerView.Adapter<VideoAdapter.UrlViewHolder>() {
+        RecyclerView.Adapter<ComposeItemHolder>() {
+        private val rowCache = SourceRowViewModelCache()
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): UrlViewHolder {
-            return UrlViewHolder(
-                ItemUrlBinding.inflate(
-                    LayoutInflater.from(parent.context),
-                    parent,
-                    false
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ComposeItemHolder =
+            ComposeItemHolder.create(parent, matchWidth = true)
+
+        override fun onBindViewHolder(holder: ComposeItemHolder, position: Int) {
+            val video = extractor.videos[position]
+            val row = UrlRowData()
+            bindVideoDetails(row, video)
+            val showDownload = isDownloadMenu == true
+            val showSub = extractor.subtitles.isNotEmpty()
+            holder.show {
+                UrlCard(
+                    quality = row.quality, details = row.details, note = row.note, size = row.size,
+                    showSub = showSub, showDownload = showDownload,
+                    onClick = { onRowClick(holder.bindingAdapterPosition) },
+                    onLongClick = { onRowLongClick(holder.bindingAdapterPosition) },
+                    onSub = { onSubClick() },
+                    onDownload = { onDownloadClick(holder.bindingAdapterPosition) },
                 )
-            )
+            }
         }
 
-        override fun onBindViewHolder(holder: UrlViewHolder, position: Int) {
-            val binding = holder.binding
-            val video = extractor.videos[position]
-            if (isDownloadMenu == true) {
-                binding.urlDownload.visibility = View.VISIBLE
-            } else {
-                binding.urlDownload.visibility = View.GONE
-            }
+        private fun onSubClick() {
             val subtitles = extractor.subtitles
-            if (subtitles.isNotEmpty()) {
-                binding.urlSub.visibility = View.VISIBLE
-            } else {
-                binding.urlSub.visibility = View.GONE
+            if (subtitles.isNotEmpty()) showSubtitleDownloadDialog(subtitles) else snackString(R.string.no_subtitles_available)
+        }
+
+        private fun showSubtitleDownloadDialog(subtitles: List<Subtitle>) {
+            val subtitleNames = subtitles.map { it.language }
+            var subtitleToDownload: Subtitle? = null
+            val currentEp = media?.anime?.episodes?.getEpisode(media?.anime?.selectedEpisode) ?: episode
+            val epNumber = currentEp?.number ?: media?.anime?.selectedEpisode ?: "1"
+            (activity ?: currActivity())?.customAlertDialog()?.apply {
+                setTitle(R.string.download_subtitle)
+                singleChoiceItems(subtitleNames.toTypedArray(), dismissOnSelect = false) { which ->
+                    subtitleToDownload = subtitles[which]
+                }
+                setPosButton(R.string.download) {
+                    scope.launch(Dispatchers.IO) {
+                        val sub = subtitleToDownload ?: return@launch
+                        val ctx = context ?: currContext() ?: return@launch
+                        val m = media ?: return@launch
+                        SubtitleDownloader.downloadSubtitle(
+                            ctx,
+                            sub.file.url,
+                            DownloadedType(
+                                m.mainName(),
+                                epNumber,
+                                MediaType.ANIME
+                            )
+                        )
+                    }
+                }
+                setNegButton(R.string.cancel) {}
+            }?.show()
+        }
+
+        private fun selectVideoForEpisode(position: Int): Episode? {
+            val currentEp = media?.anime?.episodes?.getEpisode(media?.anime?.selectedEpisode) ?: episode
+            val epKey = media?.anime?.episodes?.getEpisodeKey(media?.anime?.selectedEpisode) ?: media?.anime?.selectedEpisode
+            if (currentEp != null) {
+                currentEp.selectedExtractor = extractor.server.name
+                currentEp.selectedVideo = position
             }
-            binding.urlSub.setOnClickListener {
-                if (subtitles.isNotEmpty()) {
-                    val subtitleNames = subtitles.map { it.language }
-                    var subtitleToDownload: Subtitle? = null
-                    val currentEp = media?.anime?.episodes?.getEpisode(media?.anime?.selectedEpisode) ?: episode
-                    val epNumber = currentEp?.number ?: media?.anime?.selectedEpisode ?: "1"
-                    (activity ?: currActivity())?.customAlertDialog()?.apply {
-                        setTitle(R.string.download_subtitle)
-                        singleChoiceItems(subtitleNames.toTypedArray(),  dismissOnSelect = false) { which ->
-                            subtitleToDownload = subtitles[which]
-                        }
-                        setPosButton(R.string.download) {
-                            scope.launch(Dispatchers.IO) {
-                                if (subtitleToDownload != null) {
-                                    SubtitleDownloader.downloadSubtitle(
-                                        context ?: currContext() ?: return@launch,
-                                        subtitleToDownload.file.url,
-                                        DownloadedType(
-                                            media!!.mainName(),
-                                            epNumber,
-                                            MediaType.ANIME
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                        setNegButton(R.string.cancel) {}
-                    }?.show()
+            if (epKey != null) {
+                media?.anime?.episodes?.get(epKey)?.selectedExtractor = extractor.server.name
+                media?.anime?.episodes?.get(epKey)?.selectedVideo = position
+            }
+            return currentEp
+        }
+
+        private fun onDownloadClick(position: Int) {
+            run {
+                val currentEp = selectVideoForEpisode(position)
+                if (PrefManager.getVal<Int>(PrefName.DownloadManager) != 0) {
+                    val act = activity ?: currActivity()
+                    if (act != null && currentEp != null && media != null) {
+                        download(
+                            act,
+                            currentEp,
+                            media!!.userPreferredName
+                        )
+                    }
                 } else {
-                    snackString(R.string.no_subtitles_available)
+                    handleDownloadAddonSelection(currentEp)
                 }
             }
-            binding.urlDownload.setSafeOnClickListener {
+        }
+
+        private fun handleDownloadAddonSelection(currentEp: Episode?) {
+            val ep = currentEp ?: return
+            val selectedVideo = if (extractor.videos.size > ep.selectedVideo) {
+                extractor.videos[ep.selectedVideo]
+            } else {
+                extractor.videos.getOrNull(0)
+            }
+
+            val downloadAddonManager: DownloadAddonManager = Injekt.get()
+            if (!downloadAddonManager.isAvailable()) {
+                val ctx = context ?: currContext()
+                ctx?.customAlertDialog()?.apply {
+                    setTitle(R.string.download_addon_not_installed)
+                    setMessage(R.string.would_you_like_to_install)
+                    setPosButton(R.string.yes) {
+                        ContextCompat.startActivity(
+                            ctx,
+                            Intent(ctx, SettingsAddonActivity::class.java),
+                            null
+                        )
+                    }
+                    setNegButton(R.string.no) {}
+                    show()
+                }
+                dismissAllowingStateLoss()
+                return
+            }
+
+            selectedVideo?.file?.url?.let { url ->
+                if (url.startsWith("magnet:") || url.endsWith(".torrent")) {
+                    val torrentManager = Injekt.get<TorrentServerManager>()
+                    if (!torrentManager.isAvailable()) {
+                        toast(R.string.torrent_addon_not_available)
+                        return
+                    }
+                }
+            }
+
+            promptSubtitlesAndAudioTracks()
+        }
+
+        private fun promptSubtitlesAndAudioTracks() {
+            val selectedSubtitles = mutableListOf<String>()
+            val selectedAudioTracks = mutableListOf<String>()
+
+            val onComplete = {
+                onEpisodeDownloadHandler?.onFinishingUserSelection(
+                    extractor.server.name,
+                    selectedSubtitles,
+                    selectedAudioTracks
+                )
+            }
+
+            val onAudioPrompt = {
+                promptAudioTracks(selectedAudioTracks) { onComplete.invoke() }
+            }
+
+            if (extractor.subtitles.isNotEmpty()) {
+                promptSubtitles(selectedSubtitles, onAudioPrompt)
+            } else {
+                onAudioPrompt()
+            }
+        }
+
+        private fun promptSubtitles(
+            selectedSubtitles: MutableList<String>,
+            onComplete: () -> Unit
+        ) {
+            val subtitles = extractor.subtitles
+            val subtitleNamesArray = subtitles.map { it.language }.toTypedArray()
+            val subLanguages = arrayOf(
+                "Albanian", "Arabic", "Bosnian", "Bulgarian", "Chinese", "Croatian", "Czech", "Danish", "Dutch", "English",
+                "Estonian", "Finnish", "French", "Georgian", "German", "Greek", "Hebrew", "Hindi", "Indonesian", "Irish",
+                "Italian", "Japanese", "Korean", "Lithuanian", "Luxembourgish", "Macedonian", "Mongolian", "Norwegian",
+                "Polish", "Portuguese", "Punjabi", "Romanian", "Russian", "Serbian", "Slovak", "Slovenian", "Spanish",
+                "Turkish", "Ukrainian", "Urdu", "Vietnamese"
+            )
+            val prefLang = subLanguages.getOrNull(PrefManager.getVal<Int>(PrefName.SubLanguage)) ?: "English"
+            val isPrefEnglish = prefLang.equals("English", ignoreCase = true)
+            val hasPrefMatch = if (!isPrefEnglish) subtitleNamesArray.any { it.contains(prefLang, ignoreCase = true) } else false
+            val englishRegex = Regex("""(?i)(?:^|[^a-zA-Z])(en|eng|english)(?:[^a-zA-Z]|$)""")
+
+            val checkedItems = BooleanArray(subtitleNamesArray.size) { index ->
+                val name = subtitleNamesArray[index]
+                val isDefaultMatch = if (hasPrefMatch) {
+                    name.contains(prefLang, ignoreCase = true)
+                } else {
+                    name.contains("English", true) || englishRegex.containsMatchIn(name) || subtitles.size == 1
+                }
+                if (isDefaultMatch) {
+                    selectedSubtitles.add(subtitles[index].language)
+                }
+                isDefaultMatch
+            }
+
+            val currContext = currContext() ?: requireContext()
+            currContext.customAlertDialog().apply {
+                setTitle(R.string.download_subtitle)
+                multiChoiceItems(subtitleNamesArray, checkedItems) {
+                    it.forEachIndexed { index, isChecked ->
+                        val subtitleName = subtitles[index].language
+                        if (isChecked) {
+                            if (!selectedSubtitles.contains(subtitleName)) selectedSubtitles.add(subtitleName)
+                        } else {
+                            selectedSubtitles.remove(subtitleName)
+                        }
+                    }
+                }
+                setPosButton(R.string.download) {
+                    onComplete()
+                }
+                setNegButton(R.string.skip) {
+                    selectedSubtitles.clear()
+                    onComplete()
+                }
+                setNeutralButton(R.string.cancel) {
+                    selectedSubtitles.clear()
+                }
+                show()
+            }
+        }
+
+        private fun promptAudioTracks(
+            selectedAudioTracks: MutableList<String>,
+            onComplete: () -> Unit
+        ) {
+            val audioTracks = extractor.audioTracks.map { it.lang }
+            if (audioTracks.isEmpty()) {
+                onComplete()
+                return
+            }
+            val audioNamesArray = audioTracks.toTypedArray()
+            val checkedItems = BooleanArray(audioNamesArray.size) { false }
+            val currContext = currContext() ?: requireContext()
+
+            currContext.customAlertDialog().apply {
+                setTitle(R.string.download_audio_tracks)
+                multiChoiceItems(audioNamesArray, checkedItems) {
+                    it.forEachIndexed { index, isChecked ->
+                        val audioName = extractor.audioTracks[index].lang
+                        if (isChecked) {
+                            selectedAudioTracks.add(audioName)
+                        } else {
+                            selectedAudioTracks.remove(audioName)
+                        }
+                    }
+                }
+                setPosButton(R.string.download) {
+                    onComplete()
+                }
+                setNegButton(R.string.skip) {
+                    selectedAudioTracks.clear()
+                    onComplete()
+                }
+                setNeutralButton(R.string.cancel) {
+                    selectedAudioTracks.clear()
+                }
+                show()
+            }
+        }
+
+        private fun bindVideoDetails(binding: UrlRowData, video: Video) {
+            if (video.format == VideoType.CONTAINER && video.size != null) {
+                val formattedSize = if (video.size == 0.0) {
+                    getString(R.string.size_unknown)
+                } else {
+                    DecimalFormat("#.##").format(video.size ?: 0)
+                }
+                val prefix = if (video.extraNote != null) " : " else ""
+                binding.size = getString(R.string.mb_size, "$prefix$formattedSize")
+            }
+            val isPref = video.preferred || extractor.isPreferred
+            // CONTAINER is the plain-file default, not worth a line on every card
+            val note = listOfNotNull(
+                video.format.name.takeIf { video.format != VideoType.CONTAINER },
+                "Preferred".takeIf { isPref }
+            ).joinToString(" • ")
+            binding.note = note
+            val hoster = video.hoster ?: extractor.server.hoster
+            val cleanServerName = if (hoster != null && extractor.server.name.startsWith("$hoster - ")) {
+                extractor.server.name.removePrefix("$hoster - ")
+            } else {
+                extractor.server.name
+            }
+            val label = if (hoster != null && cleanServerName.isNotBlank() && cleanServerName != hoster) {
+                "$hoster • $cleanServerName"
+            } else {
+                extractor.server.name
+            }
+            if (bindReleaseRow(binding, video)) return
+            // multi-line names (release, stats, languages) read better below a short bold first line
+            val lines = label.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            binding.quality = lines.firstOrNull() ?: label
+            binding.details = lines.drop(1).joinToString("\n")
+        }
+
+        /**
+         * Torrent-style rows (release name plus emoji-tagged seeders / size / source lines)
+         * shown as parsed fields: release group (or the clean title) on top, then the clean
+         * title, the tags (quality, languages, audio, codec) and seeders · size · source.
+         * Returns false for plain stream rows, which keep the label as sent.
+         */
+        private fun bindReleaseRow(binding: UrlRowData, video: Video): Boolean {
+            val name = extractor.server.name
+            val row = runCatching {
+                rowCache.getOrBuild(SourceRowViewModelCache.rowKey(name, video.format.name, video.file.url)) {
+                    SourceRowSummarizer.build(
+                        displayLabel = name,
+                        qualityText = name,
+                        format = video.format,
+                        url = video.file.url,
+                    )
+                }
+            }.getOrNull() ?: return false
+            if (row.presentation != SourcePresentationKind.RELEASE) return false
+            val header = row.header?.takeIf { it.isNotBlank() } ?: return false
+            binding.quality = header
+            binding.details = releaseDetailLines(row, header).joinToString("\n")
+            return true
+        }
+
+        private fun releaseDetailLines(row: SourceRowViewModel, header: String): List<String> {
+            val title = row.cleanSubtitle?.takeIf { it.isNotBlank() } ?: row.subtitle
+            val tags = row.pills.joinToString(" · ") { it.text }
+            val meta = row.meta.filter { it.icon != SourceMetaIcon.TRACK }.joinToString(" · ") { it.text }
+            return listOfNotNull(title?.takeIf { it != header }, tags, meta).filter { it.isNotBlank() }
+        }
+
+        override fun getItemCount(): Int = extractor.videos.size
+
+        private fun onRowClick(position: Int) {
+            if (isDownloadMenu == true) {
+                onDownloadClick(position)
+                return
+            }
+            tryWith(true) {
                 val currentEp = media?.anime?.episodes?.getEpisode(media?.anime?.selectedEpisode) ?: episode
                 val epKey = media?.anime?.episodes?.getEpisodeKey(media?.anime?.selectedEpisode) ?: media?.anime?.selectedEpisode
                 if (currentEp != null) {
@@ -1049,212 +1428,38 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
                     media?.anime?.episodes?.get(epKey)?.selectedExtractor = extractor.server.name
                     media?.anime?.episodes?.get(epKey)?.selectedVideo = position
                 }
-                if ((PrefManager.getVal(PrefName.DownloadManager) as Int) != 0) {
-                    val act = activity ?: currActivity()
-                    if (act != null && currentEp != null) {
-                        download(
-                            act,
-                            currentEp,
-                            media!!.userPreferredName
-                        )
-                    }
+                // the box as it is now, not as it was when the sheet opened
+                if (ui.makeDefaultChecked) {
+                    media!!.selected!!.server = extractor.server.name
+                    media!!.selected!!.video = position
+                    model.saveSelected(media!!.id, media!!.selected!!)
                 }
-                else {
-                    val ep = currentEp ?: return@setSafeOnClickListener
-                    val selectedVideo =
-                        if (extractor.videos.size > ep.selectedVideo) extractor.videos[ep.selectedVideo] else extractor.videos.getOrNull(0)
-                    val downloadAddonManager: DownloadAddonManager = Injekt.get()
-                    if (!downloadAddonManager.isAvailable()) {
-                        val context = context ?: currContext()
-                        context?.customAlertDialog()?.apply {
-                            setTitle(R.string.download_addon_not_installed)
-                            setMessage(R.string.would_you_like_to_install)
-                            setPosButton(R.string.yes) {
-                                ContextCompat.startActivity(
-                                    context,
-                                    Intent(context, SettingsAddonActivity::class.java),
-                                    null
-                                )
-                            }
-                            setNegButton(R.string.no) {
-                                return@setNegButton
-                            }
-                            show()
-                        }
-                        dismissAllowingStateLoss()
-                        return@setSafeOnClickListener
-                    }
-                    selectedVideo?.file?.url?.let { url ->
-                        if (url.startsWith("magnet:") || url.endsWith(".torrent")) {
-                            val torrentManager = Injekt.get<TorrentServerManager>()
-                            if (!torrentManager.isAvailable()) {
-                                toast(R.string.torrent_addon_not_available)
-                                return@setSafeOnClickListener
-                            }
-                        }
-                    }
-
-                    val subtitleNames = subtitles.map { it.language }
-                    var selectedSubtitles: MutableList<String> = mutableListOf()
-                    var selectedAudioTracks: MutableList<String> = mutableListOf()
-
-                    val currContext = currContext() ?: requireContext()
-
-                    fun go(){
-                        onEpisodeDownloadHandler?.onFinishingUserSelection(extractor.server.name, selectedSubtitles, selectedAudioTracks)
-                    }
-
-                    fun checkAudioTracks() {
-                        val audioTracks = extractor.audioTracks.map { it.lang }
-                        if (audioTracks.isNotEmpty()) {
-                            val audioNamesArray = audioTracks.toTypedArray()
-                            val checkedItems = BooleanArray(audioNamesArray.size) { false }
-
-                            currContext.customAlertDialog().apply { // ToTest
-                                setTitle(R.string.download_audio_tracks)
-                                multiChoiceItems(audioNamesArray, checkedItems) {
-                                    it.forEachIndexed { index, isChecked ->
-                                        val audioName = extractor.audioTracks[index].lang
-                                        if (isChecked) {
-                                            selectedAudioTracks.add(audioName)
-                                        } else {
-                                            selectedAudioTracks.remove(audioName)
-                                        }
-                                    }
-                                }
-                                setPosButton(R.string.download) {
-                                    go()
-                                }
-                                setNegButton(R.string.skip) {
-                                    selectedAudioTracks = mutableListOf()
-                                    go()
-                                }
-                                setNeutralButton(R.string.cancel) {
-                                    selectedAudioTracks = mutableListOf()
-                                }
-                                show()
-                            }
-                        } else {
-                            go()
-                        }
-                    }
-                    if (subtitles.isNotEmpty()) { // ToTest
-                        val subtitleNamesArray = subtitleNames.toTypedArray()
-                        val subLanguages = arrayOf(
-                            "Albanian", "Arabic", "Bosnian", "Bulgarian", "Chinese", "Croatian", "Czech", "Danish", "Dutch", "English",
-                            "Estonian", "Finnish", "French", "Georgian", "German", "Greek", "Hebrew", "Hindi", "Indonesian", "Irish",
-                            "Italian", "Japanese", "Korean", "Lithuanian", "Luxembourgish", "Macedonian", "Mongolian", "Norwegian",
-                            "Polish", "Portuguese", "Punjabi", "Romanian", "Russian", "Serbian", "Slovak", "Slovenian", "Spanish",
-                            "Turkish", "Ukrainian", "Urdu", "Vietnamese"
-                        )
-                        val prefLang = subLanguages.getOrNull(PrefManager.getVal<Int>(PrefName.SubLanguage)) ?: "English"
-                        val isPrefEnglish = prefLang.equals("English", ignoreCase = true)
-                        val hasPrefMatch = if (!isPrefEnglish) subtitleNamesArray.any { it.contains(prefLang, ignoreCase = true) } else false
-                        val englishRegex = Regex("""(?i)(?:^|[^a-zA-Z])(en|eng|english)(?:[^a-zA-Z]|$)""")
-
-                        val checkedItems = BooleanArray(subtitleNamesArray.size) { index ->
-                            val name = subtitleNamesArray[index]
-                            val isDefaultMatch = if (hasPrefMatch) {
-                                name.contains(prefLang, ignoreCase = true)
-                            } else {
-                                name.contains("English", true) || englishRegex.containsMatchIn(name) || (subtitles.size == 1)
-                            }
-                            if (isDefaultMatch) {
-                                selectedSubtitles.add(subtitles[index].language)
-                            }
-                            isDefaultMatch
-                        }
-
-                        currContext.customAlertDialog().apply {
-                            setTitle(R.string.download_subtitle)
-                            multiChoiceItems(subtitleNamesArray, checkedItems) {
-                                it.forEachIndexed { index, isChecked ->
-                                    val subtitleName = subtitles[index].language
-                                    if (isChecked) {
-                                        if (!selectedSubtitles.contains(subtitleName)) selectedSubtitles.add(subtitleName)
-                                    } else {
-                                        selectedSubtitles.remove(subtitleName)
-                                    }
-                                }
-                            }
-                            setPosButton(R.string.download) {
-                                checkAudioTracks()
-                            }
-                            setNegButton(R.string.skip) {
-                                selectedSubtitles = mutableListOf()
-                                checkAudioTracks()
-                            }
-                            setNeutralButton(R.string.cancel) {
-                                selectedSubtitles = mutableListOf()
-                            }
-                            show()
-                        }
-                    } else {
-                        checkAudioTracks()
-                    }
-                }
+                Log.d("AnimeDownloader", "Should start the player")
+                startExoplayer(media!!)
             }
-            if (video.format == VideoType.CONTAINER) {
-                binding.urlSize.isVisible = video.size != null
-                // if video size is null or 0, show "Unknown Size" else show the size in MB
-                val sizeText = getString(
-                    R.string.mb_size, "${if (video.extraNote != null) " : " else ""}${
-                        if (video.size == 0.0) getString(R.string.size_unknown) else DecimalFormat("#.##").format(
-                            video.size ?: 0
-                        )
-                    }"
-                )
-                binding.urlSize.text = sizeText
-            }
-            val isPref = video.preferred || extractor.isPreferred
-            binding.urlNote.visibility = View.VISIBLE
-            binding.urlNote.text = if (isPref) "${video.format.name} • Preferred" else video.format.name
-            binding.urlQuality.text = extractor.server.name
         }
 
-        override fun getItemCount(): Int = extractor.videos.size
-
-        private inner class UrlViewHolder(val binding: ItemUrlBinding) :
-            RecyclerView.ViewHolder(binding.root) {
-            init {
-                itemView.setSafeOnClickListener {
-                    if (isDownloadMenu == true) {
-                        binding.urlDownload.performClick()
-                        return@setSafeOnClickListener
-                    }
-                    tryWith(true) {
-                        val currentEp = media?.anime?.episodes?.getEpisode(media?.anime?.selectedEpisode) ?: episode
-                        val epKey = media?.anime?.episodes?.getEpisodeKey(media?.anime?.selectedEpisode) ?: media?.anime?.selectedEpisode
-                        if (currentEp != null) {
-                            currentEp.selectedExtractor = extractor.server.name
-                            currentEp.selectedVideo = bindingAdapterPosition
-                        }
-                        if (epKey != null) {
-                            media?.anime?.episodes?.get(epKey)?.selectedExtractor = extractor.server.name
-                            media?.anime?.episodes?.get(epKey)?.selectedVideo = bindingAdapterPosition
-                        }
-                        if (makeDefault) {
-                            media!!.selected!!.server = extractor.server.name
-                            media!!.selected!!.video = bindingAdapterPosition
-                            model.saveSelected(media!!.id, media!!.selected!!)
-                        }
-                        Log.d("AnimeDownloader", "Should start the player")
-                        startExoplayer(media!!)
-                    }
-                }
-                itemView.setOnLongClickListener {
-                    val video = extractor.videos[bindingAdapterPosition]
-                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(Uri.parse(video.file.url), "video/*")
-                    }
-                    copyToClipboard(video.file.url, true)
-                    dismissAllowingStateLoss()
-                    startActivity(Intent.createChooser(intent, "Open Video in :"))
-                    true
+        private fun onRowLongClick(position: Int) {
+            val video = extractor.videos.getOrNull(position) ?: return
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                if (video.file.url.startsWith("magnet:", ignoreCase = true)) {
+                    data = Uri.parse(video.file.url)
+                } else {
+                    setDataAndType(Uri.parse(video.file.url), "video/*")
                 }
             }
+            copyToClipboard(video.file.url, true)
+            dismissAllowingStateLoss()
+            startActivity(Intent.createChooser(intent, "Open Video in :"))
         }
     }
+
+    private class UrlRowData(
+        var quality: String = "",
+        var details: String = "",
+        var note: String = "",
+        var size: String? = null,
+    )
 
     companion object {
         fun newInstance(
@@ -1289,8 +1494,4 @@ class SelectorDialogFragment : BottomSheetDialogFragment() {
         super.onDismiss(dialog)
     }
 
-    override fun onDestroyView() {
-        super.onDestroyView()
-        _binding = null
-    }
 }

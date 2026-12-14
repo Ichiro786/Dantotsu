@@ -4,17 +4,10 @@ import android.graphics.drawable.Drawable
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import tachiyomi.domain.source.anime.model.AnimeSourceData
 
-sealed class AnimeExtension {
+import eu.kanade.tachiyomi.extension.model.BaseExtension
+import eu.kanade.tachiyomi.extension.model.ExtensionContentWarning
 
-    abstract val name: String
-    abstract val pkgName: String
-    abstract val versionName: String
-    abstract val versionCode: Long
-    abstract val libVersion: Double
-    abstract val lang: String?
-    abstract val isNsfw: Boolean
-    abstract val hasReadme: Boolean
-    abstract val hasChangelog: Boolean
+sealed class AnimeExtension : BaseExtension {
 
     data class Installed(
         override val name: String,
@@ -34,6 +27,8 @@ sealed class AnimeExtension {
         val isUnofficial: Boolean = false,
         val repository: String? = null,
         val repoName: String? = null,
+        override val contentWarning: ExtensionContentWarning =
+            if (isNsfw) ExtensionContentWarning.NSFW else ExtensionContentWarning.SAFE,
     ) : AnimeExtension()
 
     data class Available(
@@ -51,6 +46,8 @@ sealed class AnimeExtension {
         val iconUrl: String,
         val repository: String,
         val repoName: String? = null,
+        override val contentWarning: ExtensionContentWarning =
+            if (isNsfw) ExtensionContentWarning.NSFW else ExtensionContentWarning.SAFE,
     ) : AnimeExtension()
 
     data class Untrusted(
@@ -64,6 +61,8 @@ sealed class AnimeExtension {
         override val isNsfw: Boolean = false,
         override val hasReadme: Boolean = false,
         override val hasChangelog: Boolean = false,
+        override val contentWarning: ExtensionContentWarning =
+            if (isNsfw) ExtensionContentWarning.NSFW else ExtensionContentWarning.SAFE,
     ) : AnimeExtension()
 }
 

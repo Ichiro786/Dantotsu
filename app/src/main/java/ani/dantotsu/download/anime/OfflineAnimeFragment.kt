@@ -9,8 +9,6 @@ import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.AlphaAnimation
-import android.view.animation.LayoutAnimationController
 import android.widget.AbsListView
 import android.widget.AutoCompleteTextView
 import android.widget.GridView
@@ -24,12 +22,15 @@ import androidx.core.view.isVisible
 import androidx.core.view.marginBottom
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
-import androidx.media3.common.util.UnstableApi
 import ani.dantotsu.R
+import ani.dantotsu.offline.OfflineLabel
+import ani.dantotsu.offline.OfflinePageHost
+import ani.dantotsu.offline.showWithFade
 import ani.dantotsu.bottomBarOrNull
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
 import ani.dantotsu.currActivity
 import ani.dantotsu.currContext
+import ani.dantotsu.download.DownloadCompat
 import ani.dantotsu.download.DownloadCompat.Companion.loadMediaCompat
 import ani.dantotsu.download.DownloadCompat.Companion.loadOfflineAnimeModelCompat
 import ani.dantotsu.download.DownloadedType
@@ -75,7 +76,8 @@ class OfflineAnimeFragment : Fragment(), OfflineAnimeSearchListener {
     private var downloads: List<OfflineAnimeModel> = listOf()
     private lateinit var gridView: GridView
     private lateinit var adapter: OfflineAnimeAdapter
-    private lateinit var total: TextView
+    private lateinit var total: OfflineLabel
+    private lateinit var host: OfflinePageHost
     private var downloadsJob: Job = Job()
 
     override fun onCreateView(
@@ -83,101 +85,35 @@ class OfflineAnimeFragment : Fragment(), OfflineAnimeSearchListener {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View? {
-        val view = inflater.inflate(R.layout.fragment_offline_page, container, false)
-
-        val textInputLayout = view.findViewById<TextInputLayout>(R.id.offlineMangaSearchBar)
-        textInputLayout.hint = "Anime"
-        val currentColor = textInputLayout.boxBackgroundColor
-        val semiTransparentColor = (currentColor and 0x00FFFFFF) or 0xA8000000.toInt()
-        textInputLayout.boxBackgroundColor = semiTransparentColor
-        val materialCardView = view.findViewById<MaterialCardView>(R.id.offlineMangaAvatarContainer)
-        materialCardView.setCardBackgroundColor(semiTransparentColor)
-        val color = requireContext().getThemeColor(android.R.attr.windowBackground)
-
-        val animeUserAvatar = view.findViewById<ShapeableImageView>(R.id.offlineMangaUserAvatar)
-        animeUserAvatar.setSafeOnClickListener {
-            val dialogFragment =
-                SettingsDialogFragment.newInstance(SettingsDialogFragment.Companion.PageType.OfflineANIME)
-            dialogFragment.show((it.context as AppCompatActivity).supportFragmentManager, "dialog")
-        }
+        host = OfflinePageHost(requireContext(), "Anime")
+        val page = host
+        total = page.total
+        
         if (!(PrefManager.getVal(PrefName.ImmersiveMode) as Boolean)) {
-            view.rootView.fitsSystemWindows = true
+            page.view.rootView.fitsSystemWindows = true
         }
-
-        textInputLayout.boxBackgroundColor = (color and 0x00FFFFFF) or 0x28000000
-        materialCardView.setCardBackgroundColor((color and 0x00FFFFFF) or 0x28000000)
-
-        val searchView = view.findViewById<AutoCompleteTextView>(R.id.animeSearchBarText)
-        searchView.addTextChangedListener(object : TextWatcher {
-            override fun afterTextChanged(s: Editable?) {
-            }
-
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
-            }
-
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                onSearchQuery(s.toString())
-            }
-        })
-        var style: Int = PrefManager.getVal(PrefName.OfflineView)
-        val layoutList = view.findViewById<ImageView>(R.id.downloadedList)
-        val layoutCompact = view.findViewById<ImageView>(R.id.downloadedGrid)
-        var selected = when (style) {
-            0 -> layoutList
-            1 -> layoutCompact
-            else -> layoutList
+        page.onAvatar = {
+            SettingsDialogFragment.newInstance(SettingsDialogFragment.Companion.PageType.OfflineANIME)
+                .show(requireActivity().supportFragmentManager, "dialog")
         }
-        selected.alpha = 1f
-
-        fun selected(it: ImageView) {
-            selected.alpha = 0.33f
-            selected = it
-            selected.alpha = 1f
-        }
-
-        layoutList.setOnClickListener {
-            selected(it as ImageView)
-            style = 0
-            PrefManager.setVal(PrefName.OfflineView, style)
-            gridView.visibility = View.GONE
-            gridView = view.findViewById(R.id.gridView)
-            adapter.notifyNewGrid()
-            grid()
-        }
-
-        layoutCompact.setOnClickListener {
-            selected(it as ImageView)
-            style = 1
-            PrefManager.setVal(PrefName.OfflineView, style)
-            gridView.visibility = View.GONE
-            gridView = view.findViewById(R.id.gridView1)
-            adapter.notifyNewGrid()
-            grid()
-        }
-
-        gridView =
-            if (style == 0) view.findViewById(R.id.gridView) else view.findViewById(R.id.gridView1)
-        total = view.findViewById(R.id.total)
-
-        val swipeRefresh = view.findViewById<androidx.swiperefreshlayout.widget.SwipeRefreshLayout>(R.id.localRefresh)
-        swipeRefresh.setOnChildScrollUpCallback { _, _ ->
-            gridView.canScrollVertically(-1)
-        }
-        swipeRefresh.setOnRefreshListener {
-            getDownloads()
-            swipeRefresh.isRefreshing = false
-        }
+        gridView = page.bindGrid(
+            onSearch = { onSearchQuery(it) },
+            onGridChanged = {
+                gridView = it
+                adapter.notifyNewGrid()
+                grid()
+            },
+            onRefresh = {
+                getDownloads()
+            },
+        )
 
         grid()
-        return view
+        return page.view
     }
 
-    @OptIn(UnstableApi::class)
     private fun grid() {
-        gridView.visibility = View.VISIBLE
-        val fadeIn = AlphaAnimation(0f, 1f)
-        fadeIn.duration = 300 // animations  pog
-        gridView.layoutAnimation = LayoutAnimationController(fadeIn)
+        gridView.showWithFade()
         adapter = OfflineAnimeAdapter(requireContext(), downloads, this)
         getDownloads()
         gridView.adapter = adapter
@@ -244,13 +180,11 @@ class OfflineAnimeFragment : Fragment(), OfflineAnimeSearchListener {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        val scrollTop = view.findViewById<CardView>(R.id.mangaPageScrollTop)
-        scrollTop.setOnClickListener {
+        val scrollTop = host
+        scrollTop.onScrollTop = {
             gridView.smoothScrollToPositionFromTop(0, 0)
         }
 
-        // Assuming 'scrollTop' is a view that you want to hide/show
-        scrollTop.visibility = View.GONE
 
         gridView.setOnScrollListener(object : AbsListView.OnScrollListener {
             override fun onScrollStateChanged(view: AbsListView, scrollState: Int) {
@@ -264,9 +198,9 @@ class OfflineAnimeFragment : Fragment(), OfflineAnimeSearchListener {
             ) {
                 val first = view.getChildAt(0)
                 val visibility = first != null && first.top < 0
-                scrollTop.translationY =
+                scrollTop.scrollTopOffset =
                     -(navBarHeight + (bottomBarOrNull?.height ?: 0) + (bottomBarOrNull?.marginBottom ?: 0)).toFloat()
-                scrollTop.isVisible = visibility
+                scrollTop.scrollTopShown = visibility
             }
         })
         initActivity(requireActivity())
@@ -385,31 +319,20 @@ class OfflineAnimeFragment : Fragment(), OfflineAnimeSearchListener {
             } else null
             if (coverUri == null && bannerUri == null) throw Exception("No cover or banner found, probably compat")
             val title = mediaModel.mainName()
-            val score = ((if (mediaModel.userScore == 0) (mediaModel.meanScore
-                ?: 0) else mediaModel.userScore) / 10.0).toString()
+            val score = ((if (mediaModel.userScore == 0) mediaModel.meanScore
+                ?: 0 else mediaModel.userScore) / 10.0).toString()
             val isOngoing =
                 mediaModel.status == (context ?: currContext())?.getString(R.string.status_releasing)
             val isUserScored = mediaModel.userScore != 0
-            val watchedEpisodes = (mediaModel.userProgress ?: "~").toString()
-            val totalEpisode =
-                if (mediaModel.anime?.nextAiringEpisode != null) (mediaModel.anime.nextAiringEpisode.toString() + " | " + (mediaModel.anime.totalEpisodes
-                    ?: "~").toString()) else (mediaModel.anime?.totalEpisodes ?: "~").toString()
-            val chapters = " Episodes"
-            val totalEpisodesList =
-                if (mediaModel.anime?.nextAiringEpisode != null) (mediaModel.anime.nextAiringEpisode.toString()) else (mediaModel.anime?.totalEpisodes
-                    ?: "~").toString()
-            return OfflineAnimeModel(
-                title,
-                score,
-                totalEpisode,
-                totalEpisodesList,
-                watchedEpisodes,
-                type,
-                chapters,
-                isOngoing,
-                isUserScored,
-                coverUri,
-                bannerUri
+            return DownloadCompat.buildOfflineAnimeModel(
+                mediaModel = mediaModel,
+                title = title,
+                score = score,
+                type = type,
+                isOngoing = isOngoing,
+                isUserScored = isUserScored,
+                coverUri = coverUri,
+                bannerUri = bannerUri
             )
         } catch (e: Exception) {
             Logger.log(e)

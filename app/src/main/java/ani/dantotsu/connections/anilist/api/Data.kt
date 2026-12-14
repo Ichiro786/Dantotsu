@@ -229,6 +229,18 @@ class Query {
     }
 
     @Serializable
+    data class FollowActionResponse(
+        @SerialName("data")
+        val data: Data? = null
+    ) : java.io.Serializable {
+        @Serializable
+        data class Data(
+            @SerialName("result")
+            val result: FollowData? = null
+        ) : java.io.Serializable
+    }
+
+    @Serializable
     data class GenreCollection(
         @SerialName("data")
         val data: Data
@@ -249,6 +261,71 @@ class Query {
         data class Data(
             @SerialName("MediaTagCollection")
             val mediaTagCollection: List<MediaTag>?
+        ) : java.io.Serializable
+    }
+
+    @Serializable
+    data class GenresAndTags(
+        @SerialName("data")
+        val data: Data?
+    ) : java.io.Serializable {
+        @Serializable
+        data class Data(
+            @SerialName("GenreCollection")
+            val genreCollection: List<String>? = null,
+            @SerialName("MediaTagCollection")
+            val mediaTagCollection: List<MediaTag>? = null,
+        ) : java.io.Serializable
+    }
+
+    @Serializable
+    data class BannerCollections(
+        @SerialName("data")
+        val data: Data?
+    ) : java.io.Serializable {
+        @Serializable
+        data class Data(
+            @SerialName("anime")
+            val anime: ani.dantotsu.connections.anilist.api.MediaListCollection? = null,
+            @SerialName("manga")
+            val manga: ani.dantotsu.connections.anilist.api.MediaListCollection? = null,
+        ) : java.io.Serializable
+    }
+
+    @Serializable
+    data class UserFavouriteIdsResponse(
+        @SerialName("data")
+        val data: Data?
+    ) : java.io.Serializable {
+        @Serializable
+        data class Data(
+            @SerialName("User")
+            val user: FavUser? = null,
+        ) : java.io.Serializable
+
+        @Serializable
+        data class FavUser(
+            @SerialName("favourites")
+            val favourites: FavGroups? = null,
+        ) : java.io.Serializable
+
+        @Serializable
+        data class FavGroups(
+            @SerialName("anime") val anime: IdNodes? = null,
+            @SerialName("manga") val manga: IdNodes? = null,
+            @SerialName("characters") val characters: IdNodes? = null,
+            @SerialName("staff") val staff: IdNodes? = null,
+            @SerialName("studios") val studios: IdNodes? = null,
+        ) : java.io.Serializable
+
+        @Serializable
+        data class IdNodes(
+            @SerialName("nodes") val nodes: List<IdNode>? = null,
+        ) : java.io.Serializable
+
+        @Serializable
+        data class IdNode(
+            @SerialName("id") val id: Int,
         ) : java.io.Serializable
     }
 
@@ -393,29 +470,43 @@ class Query {
         @SerialName("name")
         val name: String,
         @SerialName("about")
-        val about: String?,
+        val about: String? = null,
         @SerialName("avatar")
-        val avatar: UserAvatar?,
+        val avatar: UserAvatar? = null,
         @SerialName("bannerImage")
-        val bannerImage: String?,
+        val bannerImage: String? = null,
         @SerialName("isFollowing")
-        var isFollowing: Boolean,
+        var isFollowing: Boolean = false,
+        @SerialName("isFollowRequested")
+        var isFollowRequested: Boolean = false,
         @SerialName("isFollower")
-        val isFollower: Boolean,
+        val isFollower: Boolean = false,
         @SerialName("isBlocked")
-        val isBlocked: Boolean,
+        val isBlocked: Boolean = false,
+        @SerialName("isLocked")
+        val isLocked: Boolean = false,
+        @SerialName("privacy")
+        val privacy: String? = null,
         @SerialName("favourites")
-        val favourites: UserFavourites?,
+        val favourites: UserFavourites? = null,
         @SerialName("statistics")
-        val statistics: NNUserStatisticTypes,
+        val statistics: NNUserStatisticTypes? = null,
         @SerialName("siteUrl")
-        val siteUrl: String,
+        val siteUrl: String? = null,
+        @SerialName("options")
+        val options: UserProfileOptions? = null,
+    ) : java.io.Serializable
+
+    @Serializable
+    data class UserProfileOptions(
+        @SerialName("profileColor")
+        val profileColor: String? = null,
     ) : java.io.Serializable
 
     @Serializable
     data class NNUserStatisticTypes(
-        @SerialName("anime") var anime: NNUserStatistics,
-        @SerialName("manga") var manga: NNUserStatistics
+        @SerialName("anime") var anime: NNUserStatistics? = null,
+        @SerialName("manga") var manga: NNUserStatistics? = null
     ) : java.io.Serializable
 
     @Serializable

@@ -1,15 +1,15 @@
 package eu.kanade.tachiyomi.animesource.online
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.HttpServer
-import eu.kanade.tachiyomi.animesource.model.ThumbnailInfo
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.ThumbnailInfo
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
@@ -44,6 +44,13 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * Base url of the website without the trailing slash, like: http://mysite.com
      */
     abstract val baseUrl: String
+
+    /**
+     * Returns the base (home) URL of the website as a string.
+     *
+     * @since extensions-lib 17
+     */
+    open fun getHomeUrl(): String = baseUrl
 
     /**
      * Version id used to generate the source id. If the site completely changes and urls are
@@ -434,9 +441,9 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     }
 
     /**
-     * Enable the use of a local http server. Return an instance of HttpServer; the app starts
-     * it before playback and stops it when the video changes or the player closes. Videos
-     * that use it carry [HttpServer.PLACEHOLDER_URL] in their urls ([Video.usesHttpServer]).
+     * Enable the use of a local http server.
+     *
+     * Return an instance of HttpServer. The app handles starting and closing of the server.
      *
      * @since extensions-lib 17
      */
@@ -446,9 +453,10 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
 
     /**
      * Return info for thumbnails to be used as a preview when seeking.
-     * The host does not use this yet; present so lib 17 overrides link.
      *
      * @since extensions-lib 17
+     * @param video the video information.
+     * @return the info for thumbnails. Return null if no thumbnails exist.
      */
     open suspend fun getVideoThumbnails(video: Video): ThumbnailInfo? {
         return null
@@ -458,8 +466,11 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * Return bitmap for the image tiles.
      *
      * @since extensions-lib 17
+     * @param url the url for the image tiles
+     * @return the image bitmap
      */
     open suspend fun getImageTile(url: String): Bitmap? = withIOContext {
+        // off the caller's thread, response closed, a failed tile is null instead of a crash
         runCatching {
             client.newCall(GET(url, headers)).execute().use { response ->
                 response.body.byteStream().use { BitmapFactory.decodeStream(it) }
@@ -589,7 +600,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         tries: Int,
     ): Long {
         val headers = Headers.Builder().addAll(video.headers ?: headers).add("Range", "bytes=0-1").build()
-        val request = GET(video.videoUrl!!, headers)
+        val request = GET(video.videoUrl, headers)
         val contentRange = try {
             client.newCall(request).execute().use { response ->
                 response.header("Content-Range")
@@ -633,7 +644,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
                 // logcat(LogPriority.ERROR) { "Error: end-start is less than 0" }
                 null
             }
-        return GET(video.videoUrl!!, newHeaders ?: headers)
+        return GET(video.videoUrl, newHeaders ?: headers)
     }
 
     /**
@@ -647,7 +658,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     fun safeVideoRequest(
         video: Video,
     ): Request {
-        return GET(video.videoUrl!!, video.headers ?: headers)
+        return GET(video.videoUrl, video.headers ?: headers)
     }
 
     /**

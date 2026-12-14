@@ -1,7 +1,7 @@
 package ani.dantotsu.parsers.novel
 import ani.dantotsu.FileUrl
 import ani.dantotsu.parsers.Book
-import ani.dantotsu.parsers.NovelParser
+import ani.dantotsu.parsers.HtmlNovelParser
 import ani.dantotsu.parsers.ShowResponse
 import ani.dantotsu.util.Logger
 import kotlinx.serialization.json.Json
@@ -16,7 +16,7 @@ import java.io.File
 
 class LnReaderNovelParser(
     private val plugin: LnReaderInstalledPlugin
-) : NovelParser() {
+) : HtmlNovelParser() {
 
     override val name: String    get() = plugin.name
     override val hostUrl: String get() = plugin.site
@@ -37,17 +37,26 @@ class LnReaderNovelParser(
                     engineCall("searchNovels", """["${query.jsEscape()}", 1]""")
                 } catch (e: Exception) {
                     Logger.log("LnReaderNovelParser[${plugin.id}] searchNovels failed, fallback to popular: ${e.message}")
-                    engineCall("popularNovels", """[1, {}]""")
+                    engineCall("popularNovels", """[1, {"showLatestNovels": false, "filters": {}}]""")
                 }
             } else {
-                engineCall("popularNovels", """[1, {"showLatestNovels": true}]""")
+                engineCall("popularNovels", """[1, {"showLatestNovels": true, "filters": {}}]""")
             }
-            val jsonArr = runCatching { Json.parseToJsonElement(raw) as? JsonArray }.getOrNull() ?: return emptyList()
+            val parsedElement = runCatching { Json.parseToJsonElement(raw) }.getOrNull() ?: return emptyList()
+            val jsonArr: JsonArray = when (parsedElement) {
+                is JsonArray -> parsedElement
+                is JsonObject -> parsedElement["novels"] as? JsonArray
+                    ?: parsedElement["list"] as? JsonArray
+                    ?: parsedElement["data"] as? JsonArray
+                    ?: parsedElement["results"] as? JsonArray
+                    ?: return emptyList()
+                else -> return emptyList()
+            }
             jsonArr.mapNotNull { el ->
                 val obj = el as? JsonObject ?: return@mapNotNull null
-                val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val path = obj["path"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val rawCover = obj["cover"]?.jsonPrimitive?.contentOrNull ?: ""
+                val name = (obj["name"] ?: obj["title"])?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val path = (obj["path"] ?: obj["url"] ?: obj["id"])?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                val rawCover = (obj["cover"] ?: obj["coverUrl"] ?: obj["image"])?.jsonPrimitive?.contentOrNull ?: ""
                 val cover = resolveUrl(rawCover)
                 ShowResponse(
                     name     = name,
@@ -129,7 +138,7 @@ class LnReaderNovelParser(
         }
     }
 
-    suspend fun loadChapterHtml(chapterPath: String): String {
+    override suspend fun loadChapterHtml(chapterPath: String): String {
         return try {
             val raw = engineCall("parseChapter", """["${chapterPath.jsEscape()}"]""")
             val decoded = runCatching { json.decodeFromString<String>(raw) }.getOrDefault(raw)

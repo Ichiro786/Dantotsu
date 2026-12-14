@@ -3,6 +3,7 @@ package ani.dantotsu.parsers
 import ani.dantotsu.FileUrl
 import eu.kanade.tachiyomi.animesource.model.Track
 import java.io.Serializable
+import kotlinx.serialization.json.contentOrNull
 
 /**
  * Used to extract videos from a specific video host,
@@ -92,8 +93,14 @@ data class VideoServer(
     val video: eu.kanade.tachiyomi.animesource.model.Video? = null,
     val offline: Boolean = false
 ) : Serializable {
+    /** The extension that listed this server, asked for seek thumbnails. */
+    @Transient
+    var source: eu.kanade.tachiyomi.animesource.online.AnimeHttpSource? = null
+
     val isPreferred: Boolean
         get() = video?.preferred == true
+    val hoster: String?
+        get() = (video?.memo?.get("hoster") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
     constructor(name: String, embedUrl: String, extraData: Map<String, String>? = null)
             : this(name, FileUrl(embedUrl), extraData)
 
@@ -169,6 +176,8 @@ data class Video(
      * **/
     val drm: DrmInfo? = null,
     val preferred: Boolean = false,
+    val hoster: String? = null,
+    val mpvArgs: List<Pair<String, String>> = emptyList(),
     /**
      * Container mime type forced by the extension (e.g. its mpv args say the stream is
      * MPEG-TS behind a misleading url). Null = detect.

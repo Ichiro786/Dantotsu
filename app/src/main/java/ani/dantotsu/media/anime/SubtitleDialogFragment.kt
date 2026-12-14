@@ -8,19 +8,15 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.isVisible
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.lifecycleScope
-import androidx.media3.common.C
-import androidx.media3.common.Tracks
-import androidx.media3.common.util.UnstableApi
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
-import ani.dantotsu.BottomSheetDialogFragment
+import ani.dantotsu.ui.components.ComposeBottomSheetFragment
 import ani.dantotsu.R
 import ani.dantotsu.connections.subtitles.OpenSubRestItem
 import ani.dantotsu.connections.subtitles.OpenSubtitlesRestApi
@@ -30,12 +26,11 @@ import ani.dantotsu.connections.subtitles.SubSourceSub
 import ani.dantotsu.connections.subtitles.SubSourceSubtitles
 import ani.dantotsu.connections.subtitles.WyzieSub
 import ani.dantotsu.connections.subtitles.WyzieSubtitles
-import ani.dantotsu.databinding.BottomSheetSubtitlesBinding
-import ani.dantotsu.databinding.ItemSubtitleCardBinding
 import ani.dantotsu.getThemeColor
 import ani.dantotsu.media.EpisodeMapper
 import ani.dantotsu.media.MediaDetailsViewModel
 import ani.dantotsu.media.MediaNameAdapter
+import ani.dantotsu.media.anime.mpv.SubtitleTrack
 import ani.dantotsu.media.anime.player.PlayerSubtitleManager
 import ani.dantotsu.others.IdMappers
 import ani.dantotsu.parsers.Subtitle
@@ -49,18 +44,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-@OptIn(UnstableApi::class)
-class SubtitleDialogFragment : BottomSheetDialogFragment() {
+class SubtitleDialogFragment : ComposeBottomSheetFragment() {
+
+    override val opensOverImmersiveScreen = true
 
     // Models for subtitle list items
     object NoneSubtitleOption
     data class ActiveOnlineSubtitle(val title: String, val provider: String, val idOrUrl: String, val format: String? = null)
     data class OtherServerSubtitle(val serverName: String, val subtitle: Subtitle, val suffix: String = "")
-    data class EmbeddedSubtitleTrack(val group: Tracks.Group, val trackIndex: Int, val language: String?, val label: String?, val flatIndex: Int = 0)
+    data class EmbeddedSubtitleTrack(val track: SubtitleTrack, val flatIndex: Int = 0)
     enum class TabType { SERVER, ONLINE, LOCAL }
 
-    private var _binding: BottomSheetSubtitlesBinding? = null
-    private val binding get() = _binding!!
+    private val ui = SubtitleSheetUi()
     val model: MediaDetailsViewModel by activityViewModels()
 
     private lateinit var episode: Episode
@@ -143,13 +138,9 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
         return matchCodes.any { lower.contains(it) }
     }
 
-    override fun onCreateView(
-        inflater: LayoutInflater,
-        container: ViewGroup?,
-        savedInstanceState: Bundle?
-    ): View {
-        _binding = BottomSheetSubtitlesBinding.inflate(inflater, container, false)
-        return binding.root
+    @androidx.compose.runtime.Composable
+    override fun Content() {
+        SubtitleSheet(ui)
     }
 
     override fun onStart() {
@@ -167,19 +158,14 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        setupRecyclerViews()
+        ui.translateText = getString(R.string.translate_subtitle)
         setupTabNavigation()
         setupOnlineSearchControls()
         setupLocalControls()
         setupSyncControls()
+        setupTranslateButton()
 
-        binding.closeSubtitlesSheet.setOnClickListener {
-            dismiss()
-        }
-
-        binding.quickSearchOnlineBtn.setOnClickListener {
-            switchTab(1)
-        }
+        ui.onClose = { dismiss() }
 
         model.getMedia().observe(viewLifecycleOwner) { media ->
             val anime = media?.anime ?: return@observe
@@ -196,8 +182,8 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
 
             // Pre-fill search input
             val animeTitleText = media.userPreferredName
-            if (binding.onlineSearchEditText.text.isNullOrBlank()) {
-                binding.onlineSearchEditText.setText("$animeTitleText Episode $actualEpisodeNum")
+            if (ui.query.isBlank()) {
+                ui.query = "$animeTitleText Episode $actualEpisodeNum"
             }
 
             updateActiveSubtitleBadge()
@@ -232,98 +218,22 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
         }
     }
 
-    private fun setupRecyclerViews() {
-        binding.serverSubtitlesRecycler.layoutManager = LinearLayoutManager(requireContext())
-        binding.onlineSubtitlesRecycler.layoutManager = LinearLayoutManager(requireContext())
-        binding.localSubtitlesRecycler.layoutManager = LinearLayoutManager(requireContext())
-    }
-
     private fun setupTabNavigation() {
-        binding.tabSubtitlesBtn.setOnClickListener { switchTab(0) }
-        binding.tabOnlineBtn.setOnClickListener { switchTab(1) }
-        binding.tabLocalBtn.setOnClickListener { switchTab(2) }
-        binding.tabSyncBtn.setOnClickListener { switchTab(3) }
-        updateTabStyles()
+        ui.onTab = { switchTab(it) }
     }
 
     private fun switchTab(tabIndex: Int) {
         currentTab = tabIndex
-        updateTabStyles()
-
-        binding.tabSubtitlesLayout.isVisible = currentTab == 0
-        binding.tabOnlineLayout.isVisible = currentTab == 1
-        binding.tabLocalLayout.isVisible = currentTab == 2
-        binding.tabSyncLayout.isVisible = currentTab == 3
+        ui.tab = tabIndex
 
         if (currentTab == 1 && currentOnlineResults.isEmpty()) {
             performOnlineSearch()
         }
     }
 
-    private fun updateTabStyles() {
-        // Theme pair (container + on-container) so the selected tab stays readable in every theme
-        // (a tint of the custom primary colour with that same colour as text vanished in
-        // monochrome/light themes).
-        val selectedBgColor = requireContext().getThemeColor(com.google.android.material.R.attr.colorPrimaryContainer)
-        val primaryColor = requireContext().getThemeColor(com.google.android.material.R.attr.colorOnPrimaryContainer)
-        val unselectedTextColor = try {
-            val themeColor = requireContext().getThemeColor(com.google.android.material.R.attr.colorOnSurfaceVariant)
-            if (themeColor != 0) themeColor else ContextCompat.getColor(requireContext(), R.color.grey_60)
-        } catch (_: Exception) {
-            ContextCompat.getColor(requireContext(), R.color.grey_60)
-        }
-
-        // Subtitles Tab
-        if (currentTab == 0) {
-            binding.tabSubtitlesBtn.setBackgroundResource(R.drawable.badge_bg_rounded)
-            binding.tabSubtitlesBtn.backgroundTintList = ColorStateList.valueOf(selectedBgColor)
-            binding.tabSubtitlesBtn.setTextColor(primaryColor)
-        } else {
-            binding.tabSubtitlesBtn.setBackgroundResource(android.R.color.transparent)
-            binding.tabSubtitlesBtn.backgroundTintList = null
-            binding.tabSubtitlesBtn.setTextColor(unselectedTextColor)
-        }
-
-        // Online Tab
-        if (currentTab == 1) {
-            binding.tabOnlineBtn.setBackgroundResource(R.drawable.badge_bg_rounded)
-            binding.tabOnlineBtn.backgroundTintList = ColorStateList.valueOf(selectedBgColor)
-            binding.tabOnlineBtn.setTextColor(primaryColor)
-        } else {
-            binding.tabOnlineBtn.setBackgroundResource(android.R.color.transparent)
-            binding.tabOnlineBtn.backgroundTintList = null
-            binding.tabOnlineBtn.setTextColor(unselectedTextColor)
-        }
-
-        // Local Tab
-        if (currentTab == 2) {
-            binding.tabLocalBtn.setBackgroundResource(R.drawable.badge_bg_rounded)
-            binding.tabLocalBtn.backgroundTintList = ColorStateList.valueOf(selectedBgColor)
-            binding.tabLocalBtn.setTextColor(primaryColor)
-        } else {
-            binding.tabLocalBtn.setBackgroundResource(android.R.color.transparent)
-            binding.tabLocalBtn.backgroundTintList = null
-            binding.tabLocalBtn.setTextColor(unselectedTextColor)
-        }
-
-        // Sync Tab
-        if (currentTab == 3) {
-            binding.tabSyncBtn.setBackgroundResource(R.drawable.badge_bg_rounded)
-            binding.tabSyncBtn.backgroundTintList = ColorStateList.valueOf(selectedBgColor)
-            binding.tabSyncBtn.setTextColor(primaryColor)
-        } else {
-            binding.tabSyncBtn.setBackgroundResource(android.R.color.transparent)
-            binding.tabSyncBtn.backgroundTintList = null
-            binding.tabSyncBtn.setTextColor(unselectedTextColor)
-        }
-    }
-
     private fun setupOnlineSearchControls() {
-        binding.onlineSearchActionBtn.setOnClickListener {
-            performOnlineSearch()
-        }
-
-        binding.onlineRefreshBtn.setOnClickListener {
+        ui.onSearch = { performOnlineSearch() }
+        ui.onRefresh = {
             val media = model.getMedia().value
             if (media != null && ::episode.isInitialized) {
                 val episodeId = "${media.id}-${episode.number}"
@@ -335,80 +245,28 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
                 performOnlineSearch()
             }
         }
-
-        binding.onlineSearchEditText.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                performOnlineSearch()
-                true
-            } else false
-        }
-
-        // Provider chips
-        binding.chipProviderAll.setOnClickListener {
-            selectedProviderFilter = "All"
-            uncheckOtherProviderChips(binding.chipProviderAll.id)
+        ui.onProvider = { provider ->
+            selectedProviderFilter = provider
+            ui.provider = provider
             filterAndDisplayOnlineResults()
         }
-        binding.chipProviderWyzie.setOnClickListener {
-            selectedProviderFilter = "Wyzie"
-            uncheckOtherProviderChips(binding.chipProviderWyzie.id)
+        ui.onLanguage = { lang ->
+            ui.language = if (ui.language == lang) "All" else lang
+            selectedLanguageFilter = ui.language
             filterAndDisplayOnlineResults()
-        }
-        binding.chipProviderStremio.setOnClickListener {
-            selectedProviderFilter = "OpenSubtitles"
-            uncheckOtherProviderChips(binding.chipProviderStremio.id)
-            filterAndDisplayOnlineResults()
-        }
-        binding.chipProviderSubSource.setOnClickListener {
-            selectedProviderFilter = "SubSource"
-            uncheckOtherProviderChips(binding.chipProviderSubSource.id)
-            filterAndDisplayOnlineResults()
-        }
-
-        // Language filter chips
-        setupLanguageChips()
-    }
-
-    private fun uncheckOtherProviderChips(selectedId: Int) {
-        binding.chipProviderAll.isChecked = selectedId == binding.chipProviderAll.id
-        binding.chipProviderWyzie.isChecked = selectedId == binding.chipProviderWyzie.id
-        binding.chipProviderStremio.isChecked = selectedId == binding.chipProviderStremio.id
-        binding.chipProviderSubSource.isChecked = selectedId == binding.chipProviderSubSource.id
-    }
-
-    private fun setupLanguageChips() {
-        val langChips = listOf(
-            Pair(binding.chipLangEng, "English"),
-            Pair(binding.chipLangSpa, "Spanish"),
-            Pair(binding.chipLangFre, "French"),
-            Pair(binding.chipLangGer, "German"),
-            Pair(binding.chipLangPor, "Portuguese"),
-            Pair(binding.chipLangAra, "Arabic")
-        )
-
-        for ((chip, lang) in langChips) {
-            chip.setOnCheckedChangeListener { _, isChecked ->
-                if (isChecked) {
-                    langChips.filter { it.first.id != chip.id }.forEach { it.first.isChecked = false }
-                    selectedLanguageFilter = lang
-                } else {
-                    selectedLanguageFilter = "All"
-                }
-                filterAndDisplayOnlineResults()
-            }
         }
     }
 
     private fun setupLocalControls() {
-        binding.importLocalSubCard.setOnClickListener {
-            (requireActivity() as? ExoplayerView)?.requestLocalSubtitle()
+        ui.onImport = {
+            (requireActivity() as? MpvPlayerActivity)?.requestLocalSubtitle()
             dismiss()
         }
     }
 
     private fun updateActiveSubtitleBadge() {
-        val exoActivity = activity as? ExoplayerView
-        val subManager = exoActivity?.subtitleManager
+        val mpvActivity = activity as? MpvPlayerActivity
+        val subManager = mpvActivity?.subtitleManager
         val activeOnlineName = if (subManager?.activeSubtitleId != null &&
             subManager.activeSubtitleDisplayName?.contains("[Server]") != true &&
             subManager.activeSubtitleDisplayName?.startsWith("[Local]") != true
@@ -441,7 +299,54 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
             else -> getString(R.string.active_sub_prefix, "${mapLanguageCode(savedLang)} [Server]")
         }
 
-        binding.activeSubBadge.text = badgeText
+        ui.activeBadge = badgeText
+    }
+
+    private fun resolveActiveExternalSubtitle(mediaId: Int, mpvActivity: MpvPlayerActivity?, savedLang: String?): Any? {
+        val subManager = mpvActivity?.subtitleManager
+        val isOnlineActive = subManager?.activeSubtitleId != null &&
+            subManager.activeSubtitleDisplayName?.contains("[Server]") != true &&
+            subManager.activeSubtitleDisplayName?.startsWith("[Local]") != true
+        val savedEpSub = EpisodeSubtitleStore.getSavedSubtitle(mediaId, episode.number)
+
+        return when {
+            isOnlineActive -> {
+                val displayName = subManager.activeSubtitleDisplayName ?: "Online Subtitle"
+                val title = displayName.substringBefore(" (")
+                val provider = displayName.substringAfter(" (", "Online").removeSuffix(")")
+                val id = subManager.activeSubtitleId ?: ""
+                ActiveOnlineSubtitle(title, provider, id)
+            }
+            savedEpSub != null -> ActiveOnlineSubtitle(savedEpSub.displayName, savedEpSub.provider, savedEpSub.id)
+            savedLang?.startsWith("[Local]") == true -> Subtitle(language = savedLang, url = "")
+            else -> null
+        }
+    }
+
+    private fun collectEmbeddedSubtitleTracks(mpvActivity: MpvPlayerActivity?): List<EmbeddedSubtitleTrack> {
+        val tracks = mpvActivity?.currentEmbeddedSubtitleTracks ?: return emptyList()
+        if (tracks.isEmpty()) return emptyList()
+        var flatIndex = 0
+        return tracks.filter { !it.isExternal }.map { track ->
+            EmbeddedSubtitleTrack(track, flatIndex++)
+        }
+    }
+
+    private fun collectOtherServerSubtitles(): List<OtherServerSubtitle> {
+        val extractors = episode.extractors ?: return emptyList()
+        val result = mutableListOf<OtherServerSubtitle>()
+        extractors.forEach { extractor ->
+            if (extractor.server.name != episode.selectedExtractor && extractor.subtitles.isNotEmpty()) {
+                val langCounts = mutableMapOf<String, Int>()
+                extractor.subtitles.forEach { sub ->
+                    val count = (langCounts[sub.language] ?: 0) + 1
+                    langCounts[sub.language] = count
+                    val suffix = if (count > 1) " #$count" else ""
+                    result.add(OtherServerSubtitle(extractor.server.name, sub, suffix))
+                }
+            }
+        }
+        return result
     }
 
     private fun loadSubtitlesTab(episodeId: String) {
@@ -449,89 +354,105 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
         val items = mutableListOf<Any>()
         val savedLang: String? = PrefManager.getNullableCustomVal("subLang_${media.id}", null, String::class.java)
 
-        // 1. None Option
         items.add(NoneSubtitleOption)
+        val mpvActivity = activity as? MpvPlayerActivity
+        resolveActiveExternalSubtitle(media.id, mpvActivity, savedLang)?.let { items.add(it) }
 
-        // 2. Active External Subtitle (Online or Local) in Tab 0
-        val exoActivity = activity as? ExoplayerView
-        val subManager = exoActivity?.subtitleManager
-        val isOnlineActive = subManager?.activeSubtitleId != null &&
-            subManager.activeSubtitleDisplayName?.contains("[Server]") != true &&
-            subManager.activeSubtitleDisplayName?.startsWith("[Local]") != true
-        val savedEpSub = EpisodeSubtitleStore.getSavedSubtitle(media.id, episode.number)
-
-        if (isOnlineActive) {
-            val displayName = subManager!!.activeSubtitleDisplayName ?: "Online Subtitle"
-            val title = displayName.substringBefore(" (")
-            val provider = displayName.substringAfter(" (", "Online").removeSuffix(")")
-            val id = subManager.activeSubtitleId ?: ""
-            items.add(ActiveOnlineSubtitle(title, provider, id))
-        } else if (savedEpSub != null) {
-            items.add(ActiveOnlineSubtitle(savedEpSub.displayName, savedEpSub.provider, savedEpSub.id))
-        } else if (savedLang?.startsWith("[Local]") == true) {
-            items.add(Subtitle(language = savedLang, url = ""))
-        }
-
-        // 3. Current Server's Extractor Subtitles
         val currentExtractor = episode.extractors?.find { it.server.name == episode.selectedExtractor }
         if (currentExtractor != null && currentExtractor.subtitles.isNotEmpty()) {
             items.addAll(currentExtractor.subtitles)
         }
 
-        // 4. Embedded Player Tracks
-        val trackGroups = exoActivity?.currentSubTrackGroups
-        if (trackGroups != null && trackGroups.isNotEmpty()) {
-            val periodPrefix = Regex("^\\d+:")
-            var flatIndex = 0
-            trackGroups.forEach { group ->
-                for (trackIndex in 0 until group.length) {
-                    val format = group.getTrackFormat(trackIndex)
-                    val lang = format.language
-                    val label = format.label
-                    val cleanTrackId = format.id.orEmpty().replace(periodPrefix, "")
-                    val isExternal = cleanTrackId.startsWith("ext_sub_") ||
-                        cleanTrackId.startsWith("shifted_sub_") ||
-                        cleanTrackId.startsWith("local_sub_")
-                    if (lang != "none" && !isExternal) {
-                        items.add(EmbeddedSubtitleTrack(group, trackIndex, lang, label, flatIndex++))
+        items.addAll(collectEmbeddedSubtitleTracks(mpvActivity))
+        items.addAll(collectOtherServerSubtitles())
+
+        val hasAnySubtitles = items.size > 1
+        ui.noServerBanner = !hasAnySubtitles
+        ui.serverCards = buildCards(items, TabType.SERVER)
+
+        if (!episode.allStreams) {
+            val sourceIndex = media.selected?.sourceIndex ?: 0
+            lifecycleScope.launch(Dispatchers.IO) {
+                model.loadEpisodeVideos(episode, sourceIndex, post = false)
+                withContext(Dispatchers.Main) {
+                    if (view != null && isAdded && currentTab == 0) {
+                        loadSubtitlesTab(episodeId)
                     }
                 }
             }
         }
-
-        // 5. Other Servers' Subtitles for this Episode (Cross-server extraction)
-        episode.extractors?.forEach { extractor ->
-            if (extractor.server.name != episode.selectedExtractor && extractor.subtitles.isNotEmpty()) {
-                val langCounts = mutableMapOf<String, Int>()
-                extractor.subtitles.forEach { sub ->
-                    val count = (langCounts[sub.language] ?: 0) + 1
-                    langCounts[sub.language] = count
-                    val suffix = if (count > 1) " #$count" else ""
-                    items.add(OtherServerSubtitle(extractor.server.name, sub, suffix))
-                }
-            }
-        }
-
-        val hasAnySubtitles = items.size > 1
-        binding.noServerSubsBanner.isVisible = !hasAnySubtitles
-        binding.serverSubtitlesRecycler.adapter = SubtitleAdapter(items, TabType.SERVER)
     }
 
     private fun loadLocalTab(episodeId: String) {
         val localSubs = model.getLocalSubtitles(episodeId)
-        binding.noLocalSubsBanner.isVisible = localSubs.isEmpty()
-        binding.localSubtitlesRecycler.adapter = SubtitleAdapter(localSubs, TabType.LOCAL)
+        ui.noLocalBanner = localSubs.isEmpty()
+        ui.localCards = buildCards(localSubs, TabType.LOCAL)
+    }
+
+    private fun resolveTargetEpisodeNumber(queryText: String): Int {
+        val actualEpNum = if (this@SubtitleDialogFragment::episode.isInitialized) {
+            MediaNameAdapter.findEpisodeNumber(episode.number)?.toInt()
+                ?: episode.number.filter { it.isDigit() }.toIntOrNull()
+                ?: 1
+        } else 1
+
+        val parsedEpFromQuery = if (queryText.isNotBlank()) {
+            MediaNameAdapter.findEpisodeNumber(queryText)?.toInt()
+        } else null
+        return parsedEpFromQuery ?: actualEpNum
+    }
+
+    private suspend fun fetchAllOnlineSubtitles(
+        imdbId: String,
+        targetEpisodeNum: Int,
+        seasonEpisode: EpisodeMapper.SeasonEpisode,
+        queryText: String,
+        media: ani.dantotsu.media.Media
+    ): List<Any> {
+        val onlineSubs = mutableListOf<Any>()
+        try {
+            onlineSubs.addAll(WyzieSubtitles.getWyzieSubtitles(imdbId, seasonEpisode.season, seasonEpisode.episode))
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        try {
+            onlineSubs.addAll(SubSourceSubtitles.getSubtitles(imdbId, targetEpisodeNum, seasonEpisode.season))
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        try {
+            onlineSubs.addAll(OpenSubtitlesRestApi.search(imdbId, targetEpisodeNum, seasonEpisode.season, queryText))
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        try {
+            val fetchedStremio = StremioSubtitles.getSubtitles(media, seasonEpisode.season, seasonEpisode.episode)
+            val existingUrls = onlineSubs.mapNotNull {
+                when (it) {
+                    is WyzieSub -> it.url
+                    is StremioSub -> it.url
+                    else -> null
+                }
+            }.toSet()
+            val uniqueStremio = fetchedStremio.filter { sub ->
+                sub.url !in existingUrls && (!sub.id.contains(":1:1") || targetEpisodeNum == 1)
+            }
+            onlineSubs.addAll(uniqueStremio)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return onlineSubs
     }
 
     private fun performOnlineSearch() {
         searchJob?.cancel()
         val media = model.getMedia().value ?: return
 
-        binding.onlineLoadingLayout.isVisible = true
-        binding.noOnlineSubsBanner.isVisible = false
-        binding.onlineSubtitlesRecycler.isVisible = false
+        ui.onlineLoading = true
+        ui.noOnlineBanner = false
+        ui.onlineCards = emptyList()
 
-        val queryText = binding.onlineSearchEditText.text?.toString()?.trim() ?: ""
+        val queryText = ui.query.trim()
 
         searchJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -540,17 +461,7 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
                     media.idIMDB = imdbId
                 }
 
-                val actualEpNum = if (this@SubtitleDialogFragment::episode.isInitialized) {
-                    MediaNameAdapter.findEpisodeNumber(episode.number)?.toInt()
-                        ?: episode.number.filter { it.isDigit() }.toIntOrNull()
-                        ?: 1
-                } else 1
-
-                val parsedEpFromQuery = if (queryText.isNotBlank()) {
-                    MediaNameAdapter.findEpisodeNumber(queryText)?.toInt()
-                } else null
-                val targetEpisodeNum = parsedEpFromQuery ?: actualEpNum
-
+                val targetEpisodeNum = resolveTargetEpisodeNumber(queryText)
                 val seasonEpisode = EpisodeMapper.mapEpisode(
                     media,
                     targetEpisodeNum,
@@ -558,53 +469,14 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
                 )
                 currentSeasonEpisode = seasonEpisode
 
-                val onlineSubs = mutableListOf<Any>()
-                if (imdbId != null) {
-                    // 1. Fetch Wyzie Subtitles
-                    try {
-                        val wyzieSubs = WyzieSubtitles.getWyzieSubtitles(imdbId, seasonEpisode.season, seasonEpisode.episode)
-                        onlineSubs.addAll(wyzieSubs)
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-
-                    // 2. Fetch SubSource Subtitles (from AnymeX / CloudStream)
-                    try {
-                        val subSourceSubs = SubSourceSubtitles.getSubtitles(imdbId, targetEpisodeNum, seasonEpisode.season)
-                        onlineSubs.addAll(subSourceSubs)
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-
-                    // 3. Fetch OpenSubtitles REST API (from CloudStream)
-                    try {
-                        val openSubRest = OpenSubtitlesRestApi.search(imdbId, targetEpisodeNum, seasonEpisode.season, queryText)
-                        onlineSubs.addAll(openSubRest)
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-
-                    // 4. Fetch Stremio / OpenSubtitles (filter out mismatched S1E1 files)
-                    try {
-                        val fetchedStremio = StremioSubtitles.getSubtitles(media, seasonEpisode.season, seasonEpisode.episode)
-                        val existingUrls = onlineSubs.mapNotNull {
-                            when (it) {
-                                is WyzieSub -> it.url
-                                is StremioSub -> it.url
-                                else -> null
-                            }
-                        }.toSet()
-                        val uniqueStremio = fetchedStremio.filter { sub ->
-                            sub.url !in existingUrls && (!sub.id.contains(":1:1") || targetEpisodeNum == 1)
-                        }
-                        onlineSubs.addAll(uniqueStremio)
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
+                val onlineSubs = if (imdbId != null) {
+                    fetchAllOnlineSubtitles(imdbId, targetEpisodeNum, seasonEpisode, queryText, media)
+                } else {
+                    emptyList()
                 }
 
                 withContext(Dispatchers.Main) {
-                    binding.onlineLoadingLayout.isVisible = false
+                    ui.onlineLoading = false
                     currentOnlineResults = onlineSubs
                     model.saveFetchedSubtitles("${media.id}-${targetEpisodeNum}", onlineSubs)
                     filterAndDisplayOnlineResults()
@@ -612,7 +484,7 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
             } catch (e: Exception) {
                 e.printStackTrace()
                 withContext(Dispatchers.Main) {
-                    binding.onlineLoadingLayout.isVisible = false
+                    ui.onlineLoading = false
                     filterAndDisplayOnlineResults()
                 }
             }
@@ -646,7 +518,7 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
         }
 
         // Text Search Filter if user entered custom text
-        val queryText = binding.onlineSearchEditText.text?.toString()?.trim() ?: ""
+        val queryText = ui.query.trim()
         if (queryText.isNotEmpty() && !queryText.startsWith(model.getMedia().value?.userPreferredName ?: "", ignoreCase = true)) {
             filtered = filtered.filter { item ->
                 when (item) {
@@ -664,9 +536,8 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
             }
         }
 
-        binding.noOnlineSubsBanner.isVisible = filtered.isEmpty()
-        binding.onlineSubtitlesRecycler.isVisible = filtered.isNotEmpty()
-        binding.onlineSubtitlesRecycler.adapter = SubtitleAdapter(filtered, TabType.ONLINE)
+        ui.noOnlineBanner = filtered.isEmpty()
+        ui.onlineCards = buildCards(filtered, TabType.ONLINE)
     }
 
     // ==========================================
@@ -675,100 +546,68 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
     private var audioCapturedTime: Long? = null
     private var subCapturedTime: Long? = null
 
+    private fun setupTranslateButton() {
+        val manager = (activity as? MpvPlayerActivity)?.subtitleManager
+        ui.onTranslate = {
+            val langs = ani.dantotsu.media.anime.player.SubtitleTranslator.languages
+            val saved = PrefManager.getVal<String>(PrefName.SubtitleTranslateLang)
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(requireContext())
+                .setTitle(R.string.translate_subtitle_choose)
+                .setSingleChoiceItems(langs.map { it.second }.toTypedArray(), langs.indexOfFirst { it.first == saved }.coerceAtLeast(0)) { dialog, which ->
+                    val (code, name) = langs[which]
+                    PrefManager.setVal(PrefName.SubtitleTranslateLang, code)
+                    dialog.dismiss()
+                    ui.translateEnabled = false
+                    manager?.translateActiveSubtitle(
+                        code, name,
+                        onProgress = { p ->
+                            ui.translateText = getString(R.string.translating_subtitle, (p * 100).toInt())
+                        },
+                        onFinished = {
+                            ui.translateEnabled = true
+                            ui.translateText = getString(R.string.translate_subtitle)
+                        }
+                    )
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
+    }
+
     private fun setupSyncControls() {
-        val subtitleManager = (activity as? ExoplayerView)?.subtitleManager
+        val subtitleManager = (activity as? MpvPlayerActivity)?.subtitleManager
+
+        fun formatDelay(delay: Long): String {
+            val seconds = delay / 1000.0
+            return if (delay >= 0) String.format(Locale.ROOT, "+%.1fs", seconds) else String.format(Locale.ROOT, "%.1fs", seconds)
+        }
+
+        fun kindOf(delay: Long) = when {
+            delay == 0L -> DelayKind.IN_SYNC
+            delay > 0 -> DelayKind.DELAYED
+            else -> DelayKind.EARLIER
+        }
 
         fun updateSubDelayDisplay() {
             val delay = subtitleManager?.subtitleDelayMs ?: 0L
-            val seconds = delay / 1000.0
-            val formatted = if (delay >= 0) String.format(Locale.ROOT, "+%.1fs", seconds) else String.format(Locale.ROOT, "%.1fs", seconds)
-            binding.subDelayValueText.text = formatted
-            when {
-                delay == 0L -> {
-                    binding.subDelayStatusBadge.text = getString(R.string.sync_in_sync)
-                    binding.subDelayStatusBadge.backgroundTintList = ColorStateList.valueOf(requireContext().getThemeColor(androidx.appcompat.R.attr.colorPrimary))
-                }
-                delay > 0 -> {
-                    binding.subDelayStatusBadge.text = getString(R.string.sync_delayed)
-                    binding.subDelayStatusBadge.backgroundTintList = ColorStateList.valueOf(requireContext().getThemeColor(com.google.android.material.R.attr.colorTertiary))
-                }
-                else -> {
-                    binding.subDelayStatusBadge.text = getString(R.string.sync_earlier)
-                    binding.subDelayStatusBadge.backgroundTintList = ColorStateList.valueOf(requireContext().getThemeColor(com.google.android.material.R.attr.colorSecondary))
-                }
-            }
+            ui.subDelayText = formatDelay(delay)
+            ui.subDelayKind = kindOf(delay)
         }
 
         fun updateAudioDelayDisplay() {
             val delay = subtitleManager?.audioDelayMs ?: 0L
-            val seconds = delay / 1000.0
-            val formatted = if (delay >= 0) String.format(Locale.ROOT, "+%.1fs", seconds) else String.format(Locale.ROOT, "%.1fs", seconds)
-            binding.audioDelayValueText.text = formatted
-            when {
-                delay == 0L -> {
-                    binding.audioDelayStatusBadge.text = getString(R.string.sync_in_sync)
-                    binding.audioDelayStatusBadge.backgroundTintList = ColorStateList.valueOf(requireContext().getThemeColor(androidx.appcompat.R.attr.colorPrimary))
-                }
-                delay > 0 -> {
-                    binding.audioDelayStatusBadge.text = getString(R.string.sync_delayed)
-                    binding.audioDelayStatusBadge.backgroundTintList = ColorStateList.valueOf(requireContext().getThemeColor(com.google.android.material.R.attr.colorTertiary))
-                }
-                else -> {
-                    binding.audioDelayStatusBadge.text = getString(R.string.sync_earlier)
-                    binding.audioDelayStatusBadge.backgroundTintList = ColorStateList.valueOf(requireContext().getThemeColor(com.google.android.material.R.attr.colorSecondary))
-                }
-            }
+            ui.audioDelayText = formatDelay(delay)
+            ui.audioDelayKind = kindOf(delay)
         }
 
-        // Subtitle Delay chips
-        binding.subDelayMinus500.setOnClickListener {
+        ui.onSubDelay = { delta ->
             val current = subtitleManager?.subtitleDelayMs ?: 0L
-            subtitleManager?.setSubtitleDelay(current - 500L)
+            subtitleManager?.setSubtitleDelay(if (delta == null) 0L else current + delta)
             updateSubDelayDisplay()
         }
-        binding.subDelayMinus100.setOnClickListener {
-            val current = subtitleManager?.subtitleDelayMs ?: 0L
-            subtitleManager?.setSubtitleDelay(current - 100L)
-            updateSubDelayDisplay()
-        }
-        binding.subDelayReset.setOnClickListener {
-            subtitleManager?.setSubtitleDelay(0L)
-            updateSubDelayDisplay()
-        }
-        binding.subDelayPlus100.setOnClickListener {
-            val current = subtitleManager?.subtitleDelayMs ?: 0L
-            subtitleManager?.setSubtitleDelay(current + 100L)
-            updateSubDelayDisplay()
-        }
-        binding.subDelayPlus500.setOnClickListener {
-            val current = subtitleManager?.subtitleDelayMs ?: 0L
-            subtitleManager?.setSubtitleDelay(current + 500L)
-            updateSubDelayDisplay()
-        }
-
-        // Audio Delay chips
-        binding.audioDelayMinus500.setOnClickListener {
+        ui.onAudioDelay = { delta ->
             val current = subtitleManager?.audioDelayMs ?: 0L
-            subtitleManager?.setAudioDelay(current - 500L)
-            updateAudioDelayDisplay()
-        }
-        binding.audioDelayMinus100.setOnClickListener {
-            val current = subtitleManager?.audioDelayMs ?: 0L
-            subtitleManager?.setAudioDelay(current - 100L)
-            updateAudioDelayDisplay()
-        }
-        binding.audioDelayReset.setOnClickListener {
-            subtitleManager?.setAudioDelay(0L)
-            updateAudioDelayDisplay()
-        }
-        binding.audioDelayPlus100.setOnClickListener {
-            val current = subtitleManager?.audioDelayMs ?: 0L
-            subtitleManager?.setAudioDelay(current + 100L)
-            updateAudioDelayDisplay()
-        }
-        binding.audioDelayPlus500.setOnClickListener {
-            val current = subtitleManager?.audioDelayMs ?: 0L
-            subtitleManager?.setAudioDelay(current + 500L)
+            subtitleManager?.setAudioDelay(if (delta == null) 0L else current + delta)
             updateAudioDelayDisplay()
         }
 
@@ -777,7 +616,7 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
             val totalSec = ms / 1000
             val m = totalSec / 60
             val s = totalSec % 60
-            val millis = (ms % 1000) / 100
+            val millis = ms % 1000 / 100
             return String.format(Locale.ROOT, "%02d:%02d.%d", m, s, millis)
         }
 
@@ -789,24 +628,24 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
                 subtitleManager?.setSubtitleDelay(offset)
                 updateSubDelayDisplay()
                 val offsetStr = if (offset >= 0) "+${offset}ms" else "${offset}ms"
-                binding.syncHelperStatusText.text = "Audio: ${formatTime(a)} | Sub: ${formatTime(s)}\nCalculated offset: $offsetStr (Applied!)"
+                ui.syncStatus = "Audio: ${formatTime(a)} | Sub: ${formatTime(s)}\nCalculated offset: $offsetStr (Applied!)"
                 toast(getString(R.string.sync_applied_toast, offsetStr))
                 audioCapturedTime = null
                 subCapturedTime = null
             }
         }
 
-        binding.syncHearingAudioBtn.setOnClickListener {
-            val currentPos = (activity as? ExoplayerView)?.playerManager?.exoPlayer?.currentPosition ?: 0L
+        ui.onHearingAudio = {
+            val currentPos = (activity as? MpvPlayerActivity)?.playerView?.mpvView?.currentPosition?.value ?: 0L
             audioCapturedTime = currentPos
-            binding.syncHelperStatusText.text = getString(R.string.sync_audio_captured, formatTime(currentPos))
+            ui.syncStatus = getString(R.string.sync_audio_captured, formatTime(currentPos))
             checkAndCalculateSync()
         }
 
-        binding.syncSeenSubtitleBtn.setOnClickListener {
-            val currentPos = (activity as? ExoplayerView)?.playerManager?.exoPlayer?.currentPosition ?: 0L
+        ui.onSeenSubtitle = {
+            val currentPos = (activity as? MpvPlayerActivity)?.playerView?.mpvView?.currentPosition?.value ?: 0L
             subCapturedTime = currentPos
-            binding.syncHelperStatusText.text = getString(R.string.sync_sub_captured, formatTime(currentPos))
+            ui.syncStatus = getString(R.string.sync_sub_captured, formatTime(currentPos))
             checkAndCalculateSync()
         }
 
@@ -817,43 +656,42 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
     // ==========================================
     // RECYCLER VIEW ADAPTER
     // ==========================================
-    inner class SubtitleAdapter(
-        private val items: List<Any>,
-        private val tabType: TabType
-    ) : RecyclerView.Adapter<SubtitleAdapter.SubtitleViewHolder>() {
 
-        inner class SubtitleViewHolder(val binding: ItemSubtitleCardBinding) :
-            RecyclerView.ViewHolder(binding.root)
+        private class CardDraft {
+        var icon: Int = R.drawable.ic_round_subtitles_24
+        var title: String = ""
+        var details: String = ""
+        var badge: String? = null
+        var selected: Boolean = false
+        var deletable: Boolean = false
+        var onDelete: () -> Unit = {}
+        var onClick: () -> Unit = {}
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SubtitleViewHolder {
-            val binding = ItemSubtitleCardBinding.inflate(
-                LayoutInflater.from(parent.context),
-                parent,
-                false
-            )
-            return SubtitleViewHolder(binding)
-        }
+        fun build() = SubtitleCard(icon, title, details, badge, selected, deletable, onDelete, onClick)
+    }
 
-        @SuppressLint("SetTextI18n")
-        override fun onBindViewHolder(holder: SubtitleViewHolder, position: Int) {
-            val itemBinding = holder.binding
-            val item = items[position]
+    private data class SubtitleBindContext(
+        val mpvActivity: MpvPlayerActivity?,
+        val mediaId: Int,
+        val effectiveOnlineId: String?,
+        val savedLang: String?
+    )
 
-            val primaryColor = PrefManager.getVal<Int>(PrefName.PrimaryColor)
-            val highlightColor = ColorUtils.setAlphaComponent(primaryColor, 35)
-            val borderSelectedColor = ColorUtils.setAlphaComponent(primaryColor, 180)
-            val normalBorderColor = try {
-                val themeColor = requireContext().getThemeColor(com.google.android.material.R.attr.colorSurfaceVariant)
-                if (themeColor != 0) themeColor else ContextCompat.getColor(requireContext(), R.color.grey_20)
-            } catch (_: Exception) {
-                ContextCompat.getColor(requireContext(), R.color.grey_20)
-            }
-            val exoActivity = activity as? ExoplayerView
-            val subManager = exoActivity?.subtitleManager
+    private fun buildCards(items: List<Any>, tabType: TabType): List<SubtitleCard> {
+        val builder = CardBuilder(tabType)
+        val ctx = builder.buildBindContext()
+        return items.map { builder.build(it, ctx) }
+    }
+
+    private inner class CardBuilder(private val tabType: TabType) {
+
+        fun buildBindContext(): SubtitleBindContext {
+            val mpvActivity = activity as? MpvPlayerActivity
+            val subManager = mpvActivity?.subtitleManager
             val isOnlineActive = subManager?.activeSubtitleId != null &&
                 subManager.activeSubtitleDisplayName?.contains("[Server]") != true &&
                 subManager.activeSubtitleDisplayName?.startsWith("[Local]") != true
-            val activeOnlineId = if (isOnlineActive) subManager?.activeSubtitleId else null
+            val activeOnlineId = if (isOnlineActive) subManager.activeSubtitleId else null
 
             val media = model.getMedia().value
             val mediaId = media?.id ?: 0
@@ -861,357 +699,327 @@ class SubtitleDialogFragment : BottomSheetDialogFragment() {
             val effectiveOnlineId = activeOnlineId ?: savedEpSub?.id
             val savedLang: String? = PrefManager.getNullableCustomVal("subLang_${mediaId}", null, String::class.java)
 
-            // Reset visibility
-            itemBinding.formatBadge.isVisible = false
-            itemBinding.hiBadge.isVisible = false
-            itemBinding.deleteButton.isVisible = false
-            itemBinding.selectedCheckmark.isVisible = false
-            itemBinding.subtitleCardRoot.setCardBackgroundColor(Color.TRANSPARENT)
-            itemBinding.subtitleCardRoot.strokeColor = normalBorderColor
+            return SubtitleBindContext(
+                mpvActivity = mpvActivity,
+                mediaId = mediaId,
+                effectiveOnlineId = effectiveOnlineId,
+                savedLang = savedLang
+            )
+        }
 
-            when (item) {
-                // --- 1. NONE / OFF OPTION ---
-                is NoneSubtitleOption -> {
-                    itemBinding.subtitleIcon.setImageResource(R.drawable.ic_round_subtitles_off_24)
-                    itemBinding.subtitleTitle.text = getString(R.string.subtitles_off)
-                    itemBinding.subtitleDetails.text = getString(R.string.subtitles_off_desc)
+        private fun bindNoneOption(card: CardDraft, ctx: SubtitleBindContext) {
+            card.icon = R.drawable.ic_round_subtitles_off_24
+            card.title = getString(R.string.subtitles_off)
+            card.details = getString(R.string.subtitles_off_desc)
 
-                    val isSelected = effectiveOnlineId == null && (savedLang == "None" || (savedLang == null && (episode.selectedSubtitle == null || episode.selectedSubtitle == -1)))
-                    if (isSelected) {
-                        itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                        itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                        itemBinding.selectedCheckmark.isVisible = true
-                    }
+            val isSelected = ctx.effectiveOnlineId == null && (ctx.savedLang == "None" || (ctx.savedLang == null && (episode.selectedSubtitle == null || episode.selectedSubtitle == -1)))
+            if (isSelected) {
+                card.selected = true
+            }
 
-                    itemBinding.subtitleCardRoot.setOnClickListener {
-                        episode.selectedSubtitle = null
-                        model.setEpisode(episode, "Subtitle")
-                        PrefManager.setCustomVal("subLang_${mediaId}", "None")
-                        exoActivity?.subtitleManager?.clearOnlineSubtitle(mediaId, episode.number)
-                        exoActivity?.playerManager?.exoPlayer?.let { p ->
-                            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-                        }
-                        updateActiveSubtitleBadge()
-                        dismiss()
-                    }
-                }
-
-                 // --- 2. CURRENT SERVER SUBTITLES ---
-                is ActiveOnlineSubtitle -> {
-                    itemBinding.subtitleIcon.setImageResource(R.drawable.ic_globe_24)
-                    itemBinding.subtitleTitle.text = item.title
-                    itemBinding.subtitleDetails.text = "${item.provider} • Active Online Subtitle"
-
-                    val ext = item.format ?: "SRT"
-                    itemBinding.formatBadge.text = ext
-                    itemBinding.formatBadge.isVisible = true
-
-                    val isSelected = effectiveOnlineId != null
-                    if (isSelected) {
-                        itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                        itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                        itemBinding.selectedCheckmark.isVisible = true
-                    }
-
-                    itemBinding.subtitleCardRoot.setOnClickListener {
-                        updateActiveSubtitleBadge()
-                        dismiss()
-                    }
-                }
-
-                is Subtitle -> {
-                    if (item.language.startsWith("[Local]")) {
-                        // Local Subtitle from storage
-                        val fileName = item.language.removePrefix("[Local]").trim()
-                        itemBinding.subtitleIcon.setImageResource(R.drawable.ic_round_folder_24)
-                        itemBinding.subtitleTitle.text = fileName
-                        itemBinding.subtitleDetails.text = "Local Storage Subtitle"
-                        
-                        // Format Badge
-                        val ext = fileName.substringAfterLast('.', "").uppercase(Locale.ROOT)
-                        if (ext.isNotBlank()) {
-                            itemBinding.formatBadge.text = ext
-                            itemBinding.formatBadge.isVisible = true
-                        }
-
-                        val isSelected = effectiveOnlineId == null && (savedLang == item.language || (savedLang?.startsWith("[Local]") == true && savedLang.contains(fileName)))
-                        if (isSelected) {
-                            itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                            itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                            itemBinding.selectedCheckmark.isVisible = true
-                        }
-
-                        // Delete button (only visible in Local tab)
-                        itemBinding.deleteButton.isVisible = tabType == TabType.LOCAL
-                        itemBinding.deleteButton.setOnClickListener {
-                            val epId = "${mediaId}-${episode.number}"
-                            model.removeLocalSubtitle(epId, item)
-                            loadLocalTab(epId)
-                            if (savedLang == item.language) {
-                                PrefManager.setCustomVal("subLang_${mediaId}", "None")
-                                updateActiveSubtitleBadge()
-                            }
-                        }
-
-                        itemBinding.subtitleCardRoot.setOnClickListener {
-                            episode.selectedSubtitle = null
-                            PrefManager.setCustomVal("subLang_${mediaId}", item.language)
-                            exoActivity?.subtitleManager?.clearOnlineSubtitle(mediaId, episode.number)
-                            if (item.file.url.isNotBlank()) {
-                                exoActivity?.reApplyLocalSubtitle(item.file.url)
-                            }
-                            updateActiveSubtitleBadge()
-                            dismiss()
-                        }
-                    } else {
-                        // Regular Server Subtitle
-                        val langName = mapLanguageCode(item.language)
-                        itemBinding.subtitleIcon.setImageResource(R.drawable.ic_round_subtitles_24)
-                        itemBinding.subtitleTitle.text = langName
-                        val currentServerName = episode.selectedExtractor ?: getString(R.string.current_server_subs)
-                        itemBinding.subtitleDetails.text = "$currentServerName • ${item.language}"
-
-                        // Format Tag
-                        val formatTag = when (item.type) {
-                            SubtitleType.ASS -> "ASS"
-                            SubtitleType.VTT -> "VTT"
-                            SubtitleType.SRT -> "SRT"
-                            else -> null
-                        }
-                        if (formatTag != null) {
-                            itemBinding.formatBadge.text = formatTag
-                            itemBinding.formatBadge.isVisible = true
-                        }
-
-                        val currentExtractor = episode.extractors?.find { it.server.name == episode.selectedExtractor }
-                        val curSubs = currentExtractor?.subtitles ?: emptyList()
-                        val subIndex = curSubs.indexOf(item)
-
-                        val sel = episode.selectedSubtitle?.takeIf { it in curSubs.indices }
-                            ?: curSubs.indexOfFirst { it.language.equals(savedLang, ignoreCase = true) }.takeIf { it != -1 }
-                            ?: 0
-                        val isSelected = effectiveOnlineId == null && savedLang == item.language && sel == subIndex
-                        if (isSelected) {
-                            itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                            itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                            itemBinding.selectedCheckmark.isVisible = true
-                        }
-
-                        itemBinding.subtitleCardRoot.setOnClickListener {
-                            val curExt = episode.extractors?.find { it.server.name == episode.selectedExtractor }
-                            val subIdx = curExt?.subtitles?.indexOf(item) ?: -1
-                            episode.selectedSubtitle = subIdx
-                            model.setEpisode(episode, "Subtitle")
-                            PrefManager.setCustomVal("subLang_${mediaId}", item.language)
-                            exoActivity?.subtitleManager?.clearOnlineSubtitle(mediaId, episode.number)
-                            exoActivity?.playerManager?.exoPlayer?.let { p ->
-                                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
-                            }
-                            val videoUrl = exoActivity?.playerManager?.exoPlayer?.currentMediaItem?.localConfiguration?.uri?.toString().orEmpty()
-                            val embedUrl = curExt?.server?.embed?.url.orEmpty()
-                            val resolvedUrl = PlayerSubtitleManager.unwrapProxyUrl(
-                                PlayerSubtitleManager.resolveSubtitleUrl(item.file.url, embedUrl, videoUrl)
-                            )
-                            val targetTrackId = PlayerSubtitleManager.buildSubtitleId(subIdx, item.language, resolvedUrl)
-                            exoActivity?.subtitleManager?.selectSubtitleTrack(targetTrackId, item.language)
-                            updateActiveSubtitleBadge()
-                            dismiss()
-                        }
-                    }
-                }
-
-                // --- 3. OTHER SERVER SUBTITLES (Cross-server) ---
-                is OtherServerSubtitle -> {
-                    val langName = mapLanguageCode(item.subtitle.language)
-                    itemBinding.subtitleIcon.setImageResource(R.drawable.ic_round_subtitles_24)
-                    itemBinding.subtitleTitle.text = "$langName${item.suffix} [${item.serverName}]"
-                    itemBinding.subtitleDetails.text = "${item.serverName} • ${item.subtitle.language}${item.suffix}"
-
-                    val uniqueKey = "${item.subtitle.language}${item.suffix} [${item.serverName}]"
-                    val isSelected = effectiveOnlineId == null && savedLang == uniqueKey
-                    if (isSelected) {
-                        itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                        itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                        itemBinding.selectedCheckmark.isVisible = true
-                    }
-
-                    itemBinding.subtitleCardRoot.setOnClickListener {
-                        episode.selectedSubtitle = null
-                        PrefManager.setCustomVal("subLang_${mediaId}", uniqueKey)
-                        exoActivity?.subtitleManager?.clearOnlineSubtitle(mediaId, episode.number)
-                        exoActivity?.playerManager?.exoPlayer?.let { p ->
-                            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
-                        }
-                        exoActivity?.reApplyLocalSubtitle(item.subtitle.file.url)
-                        updateActiveSubtitleBadge()
-                        dismiss()
-                    }
-                }
-
-                // --- 4. EMBEDDED STREAM TRACKS ---
-                is EmbeddedSubtitleTrack -> {
-                    val langName = item.language?.let { mapLanguageCode(it) } ?: "Stream Track ${item.flatIndex + 1}"
-                    val accurateName = when {
-                        item.label.isNullOrBlank() -> "$langName (Track ${item.flatIndex + 1})"
-                        item.label.contains(langName, ignoreCase = true) -> item.label.replaceFirstChar { it.uppercase() }
-                        else -> "$langName (${item.label.replaceFirstChar { it.uppercase() }})"
-                    }
-
-                    itemBinding.subtitleIcon.setImageResource(R.drawable.ic_round_subtitles_24)
-                    itemBinding.subtitleTitle.text = accurateName
-                    itemBinding.subtitleDetails.text = "${getString(R.string.embedded_stream_subs)} • ${item.label ?: "Track ${item.flatIndex + 1}"}"
-
-                    val uniqueKey = "Embedded:$accurateName"
-                    val isSelected = effectiveOnlineId == null && (if (savedLang != null) savedLang == uniqueKey else item.group.isTrackSelected(item.trackIndex))
-                    if (isSelected) {
-                        itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                        itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                        itemBinding.selectedCheckmark.isVisible = true
-                    }
-
-                    itemBinding.subtitleCardRoot.setOnClickListener {
-                        episode.selectedSubtitle = null
-                        PrefManager.setCustomVal("subLang_${mediaId}", uniqueKey)
-                        exoActivity?.subtitleManager?.clearOnlineSubtitle(mediaId, episode.number)
-                        exoActivity?.playerManager?.exoPlayer?.let { p ->
-                            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
-                        }
-                        exoActivity?.onSetTrackGroupOverride(
-                            item.group,
-                            C.TRACK_TYPE_TEXT,
-                            item.trackIndex
-                        )
-                        updateActiveSubtitleBadge()
-                        dismiss()
-                    }
-                }
-
-                // --- 5. ONLINE SUBTITLE (WYZIE) ---
-                is WyzieSub -> {
-                    val langName = mapLanguageCode(item.language)
-                    val displayTitle = item.displayLabel.ifBlank { langName }
-                    itemBinding.subtitleIcon.setImageResource(R.drawable.ic_globe_24)
-                    itemBinding.subtitleTitle.text = displayTitle
-
-                    val seInfo = currentSeasonEpisode?.let { "S${it.season}.E${it.episode}" } ?: ""
-                    itemBinding.subtitleDetails.text = "Wyzie • ${if (seInfo.isNotEmpty()) "$seInfo • " else ""}$langName"
-
-                    itemBinding.formatBadge.text = item.format.uppercase(Locale.ROOT)
-                    itemBinding.formatBadge.isVisible = true
-
-                    val isSelected = effectiveOnlineId != null && effectiveOnlineId == item.url
-                    if (isSelected) {
-                        itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                        itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                        itemBinding.selectedCheckmark.isVisible = true
-                    }
-
-                    itemBinding.subtitleCardRoot.setOnClickListener {
-                        val exoActivity = requireActivity() as? ExoplayerView
-                        if (exoActivity != null) {
-                            episode.selectedSubtitle = -1
-                            exoActivity.applyWyzieSubtitle(item)
-                        }
-                        updateActiveSubtitleBadge()
-                        dismiss()
-                    }
-                }
-
-                // --- 6. ONLINE SUBTITLE (SUBSOURCE) ---
-                is SubSourceSub -> {
-                    val langName = mapLanguageCode(item.lang)
-                    val releaseTitle = item.releaseName.ifBlank { langName }
-                    itemBinding.subtitleIcon.setImageResource(R.drawable.ic_globe_24)
-                    itemBinding.subtitleTitle.text = releaseTitle
-                    itemBinding.subtitleDetails.text = "SubSource • $langName"
-                    itemBinding.formatBadge.text = "SRT"
-                    itemBinding.formatBadge.isVisible = true
-
-                    val isSelected = effectiveOnlineId != null && effectiveOnlineId == item.id
-                    if (isSelected) {
-                        itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                        itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                        itemBinding.selectedCheckmark.isVisible = true
-                    }
-
-                    itemBinding.subtitleCardRoot.setOnClickListener {
-                        val exoActivity = requireActivity() as? ExoplayerView
-                        if (exoActivity != null) {
-                            episode.selectedSubtitle = -1
-                            exoActivity.applySubSourceSubtitle(item)
-                        }
-                        updateActiveSubtitleBadge()
-                        dismiss()
-                    }
-                }
-
-                // --- 7. ONLINE SUBTITLE (OPEN SUBTITLES REST) ---
-                is OpenSubRestItem -> {
-                    val langName = mapLanguageCode(item.language)
-                    val displayTitle = item.fileName.ifBlank { langName }
-                    itemBinding.subtitleIcon.setImageResource(R.drawable.ic_globe_24)
-                    itemBinding.subtitleTitle.text = displayTitle
-                    itemBinding.subtitleDetails.text = "OpenSubtitles • $langName"
-
-                    val ext = item.fileName.substringAfterLast('.', "").uppercase(Locale.ROOT)
-                    if (ext.isNotBlank()) {
-                        itemBinding.formatBadge.text = ext
-                        itemBinding.formatBadge.isVisible = true
-                    }
-
-                    val isSelected = effectiveOnlineId != null && effectiveOnlineId == item.fileId.toString()
-                    if (isSelected) {
-                        itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                        itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                        itemBinding.selectedCheckmark.isVisible = true
-                    }
-
-                    itemBinding.subtitleCardRoot.setOnClickListener {
-                        val exoActivity = requireActivity() as? ExoplayerView
-                        if (exoActivity != null) {
-                            episode.selectedSubtitle = -1
-                            exoActivity.applyOpenSubRestSubtitle(item)
-                        }
-                        updateActiveSubtitleBadge()
-                        dismiss()
-                    }
-                }
-
-                // --- 8. ONLINE SUBTITLE (STREMIO / OPEN SUBTITLES) ---
-                is StremioSub -> {
-                    val langName = mapLanguageCode(item.lang)
-                    itemBinding.subtitleIcon.setImageResource(R.drawable.ic_globe_24)
-                    itemBinding.subtitleTitle.text = langName
-
-                    val seInfo = currentSeasonEpisode?.let { "S${it.season}.E${it.episode}" } ?: ""
-                    itemBinding.subtitleDetails.text = "OpenSubtitles • ${if (seInfo.isNotEmpty()) "$seInfo • " else ""}${item.lang}"
-
-                    val isSelected = effectiveOnlineId != null && (effectiveOnlineId == item.id || effectiveOnlineId == item.url)
-                    if (isSelected) {
-                        itemBinding.subtitleCardRoot.setCardBackgroundColor(highlightColor)
-                        itemBinding.subtitleCardRoot.strokeColor = borderSelectedColor
-                        itemBinding.selectedCheckmark.isVisible = true
-                    }
-
-                    itemBinding.subtitleCardRoot.setOnClickListener {
-                        val exoActivity = requireActivity() as? ExoplayerView
-                        if (exoActivity != null) {
-                            episode.selectedSubtitle = -1
-                            exoActivity.applyOnlineSubtitle(item, langName, "OpenSubtitles")
-                        }
-                        updateActiveSubtitleBadge()
-                        dismiss()
-                    }
-                }
+            card.onClick = {
+                episode.selectedSubtitle = null
+                model.setEpisode(episode, "Subtitle")
+                PrefManager.setCustomVal("subLang_${ctx.mediaId}", "None")
+                ctx.mpvActivity?.subtitleManager?.clearOnlineSubtitle(ctx.mediaId, episode.number)
+                ctx.mpvActivity?.subtitleManager?.disableSubtitles()
+                updateActiveSubtitleBadge()
+                dismiss()
             }
         }
 
-        override fun getItemCount(): Int = items.size
+        @SuppressLint("SetTextI18n")
+        private fun bindActiveOnline(item: ActiveOnlineSubtitle, card: CardDraft, ctx: SubtitleBindContext) {
+            card.icon = R.drawable.ic_globe_24
+            card.title = item.title
+            card.details = "${item.provider} • Active Online Subtitle"
+
+            val ext = item.format ?: "SRT"
+            card.badge = ext
+
+            if (ctx.effectiveOnlineId != null) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        private fun bindLocalSubtitle(item: Subtitle, card: CardDraft, ctx: SubtitleBindContext) {
+            val fileName = item.language.removePrefix("[Local]").trim()
+            card.icon = R.drawable.ic_round_folder_24
+            card.title = fileName
+            card.details = "Local Storage Subtitle"
+
+            val ext = fileName.substringAfterLast('.', "").uppercase(Locale.ROOT)
+            if (ext.isNotBlank()) {
+                card.badge = ext
+            }
+            val isSelected = ctx.effectiveOnlineId == null && (ctx.savedLang == item.language || (ctx.savedLang?.startsWith("[Local]") == true && ctx.savedLang.contains(fileName)))
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.deletable = tabType == TabType.LOCAL
+            card.onDelete = {
+                val epId = "${ctx.mediaId}-${episode.number}"
+                model.removeLocalSubtitle(epId, item)
+                loadLocalTab(epId)
+                if (ctx.savedLang == item.language) {
+                    PrefManager.setCustomVal("subLang_${ctx.mediaId}", "None")
+                    updateActiveSubtitleBadge()
+                }
+            }
+
+            card.onClick = {
+                episode.selectedSubtitle = null
+                PrefManager.setCustomVal("subLang_${ctx.mediaId}", item.language)
+                ctx.mpvActivity?.subtitleManager?.clearOnlineSubtitle(ctx.mediaId, episode.number)
+                if (item.file.url.isNotBlank()) {
+                    ctx.mpvActivity?.reApplyLocalSubtitle(item.file.url)
+                }
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        @SuppressLint("SetTextI18n")
+        private fun bindServerSubtitle(item: Subtitle, card: CardDraft, ctx: SubtitleBindContext) {
+            val langName = mapLanguageCode(item.language)
+            card.icon = R.drawable.ic_round_subtitles_24
+            card.title = langName
+            val currentServerName = episode.selectedExtractor ?: getString(R.string.current_server_subs)
+            card.details = "$currentServerName • ${item.language}"
+
+            val formatTag = when (item.type) {
+                SubtitleType.ASS -> "ASS"
+                SubtitleType.VTT -> "VTT"
+                SubtitleType.SRT -> "SRT"
+                else -> null
+            }
+            if (formatTag != null) {
+                card.badge = formatTag
+            }
+
+            val currentExtractor = episode.extractors?.find { it.server.name == episode.selectedExtractor }
+            val curSubs = currentExtractor?.subtitles ?: emptyList()
+            val subIndex = curSubs.indexOf(item)
+
+            val sel = episode.selectedSubtitle?.takeIf { it in curSubs.indices }
+                ?: curSubs.indexOfFirst { it.language.equals(ctx.savedLang, ignoreCase = true) }.takeIf { it != -1 }
+                ?: 0
+            val isSelected = ctx.effectiveOnlineId == null && ctx.savedLang == item.language && sel == subIndex
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                val curExt = episode.extractors?.find { it.server.name == episode.selectedExtractor }
+                val subIdx = curExt?.subtitles?.indexOf(item) ?: -1
+                episode.selectedSubtitle = subIdx
+                model.setEpisode(episode, "Subtitle")
+                PrefManager.setCustomVal("subLang_${ctx.mediaId}", item.language)
+                ctx.mpvActivity?.subtitleManager?.clearOnlineSubtitle(ctx.mediaId, episode.number)
+                val resolvedUrl = PlayerSubtitleManager.resolveSubtitleUrl(
+                    item.file.url,
+                    curExt?.server?.embed?.url.orEmpty(),
+                    ""
+                )
+                val selected = ctx.mpvActivity?.subtitleManager?.selectSubtitleByLabel(item.language, resolvedUrl) == true
+                if (!selected && item.file.url.isNotBlank()) {
+                    ctx.mpvActivity?.subtitleManager?.applyOtherServerSubtitle(item, episode.selectedExtractor ?: "Server", item.language)
+                }
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        @SuppressLint("SetTextI18n")
+        private fun bindOtherServer(item: OtherServerSubtitle, card: CardDraft, ctx: SubtitleBindContext) {
+            val langName = mapLanguageCode(item.subtitle.language)
+            card.icon = R.drawable.ic_round_subtitles_24
+            card.title = "$langName${item.suffix} [${item.serverName}]"
+            card.details = "${item.serverName} • ${item.subtitle.language}${item.suffix}"
+
+            val uniqueKey = "${item.subtitle.language}${item.suffix} [${item.serverName}]"
+            val isSelected = ctx.effectiveOnlineId == null && ctx.savedLang == uniqueKey
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                episode.selectedSubtitle = null
+                PrefManager.setCustomVal("subLang_${ctx.mediaId}", uniqueKey)
+                ctx.mpvActivity?.subtitleManager?.clearOnlineSubtitle(ctx.mediaId, episode.number)
+                ctx.mpvActivity?.subtitleManager?.applyOtherServerSubtitle(item.subtitle, item.serverName, uniqueKey)
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        @SuppressLint("SetTextI18n")
+        private fun bindEmbeddedTrack(item: EmbeddedSubtitleTrack, card: CardDraft, ctx: SubtitleBindContext) {
+            val langName = item.track.language?.let { mapLanguageCode(it) } ?: "Stream Track ${item.flatIndex + 1}"
+            val rawName = item.track.name
+            val accurateName = when {
+                rawName.isBlank() || rawName == "Track ${item.track.id}" -> "$langName (Track ${item.flatIndex + 1})"
+                rawName.contains(langName, ignoreCase = true) -> rawName.replaceFirstChar { it.uppercase() }
+                else -> "$langName (${rawName.replaceFirstChar { it.uppercase() }})"
+            }
+
+            card.icon = R.drawable.ic_round_subtitles_24
+            card.title = accurateName
+            card.details = "${getString(R.string.embedded_stream_subs)} • ${rawName.ifBlank { "Track ${item.flatIndex + 1}" }}"
+
+            val uniqueKey = "Embedded:$accurateName"
+            val isTrackMatched = if (ctx.savedLang != null) ctx.savedLang == uniqueKey else item.track.isSelected
+            val isSelected = ctx.effectiveOnlineId == null && isTrackMatched
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                episode.selectedSubtitle = null
+                PrefManager.setCustomVal("subLang_${ctx.mediaId}", uniqueKey)
+                ctx.mpvActivity?.subtitleManager?.clearOnlineSubtitle(ctx.mediaId, episode.number)
+                ctx.mpvActivity?.subtitleManager?.selectSubtitleTrack(item.track.id)
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        @SuppressLint("SetTextI18n")
+        private fun bindWyzieSub(item: WyzieSub, card: CardDraft, ctx: SubtitleBindContext) {
+            val langName = mapLanguageCode(item.language)
+            val displayTitle = item.displayLabel.ifBlank { langName }
+            card.icon = R.drawable.ic_globe_24
+            card.title = displayTitle
+
+            val seInfo = currentSeasonEpisode?.let { "S${it.season}.E${it.episode}" } ?: ""
+            card.details = "Wyzie • ${if (seInfo.isNotEmpty()) "$seInfo • " else ""}$langName"
+
+            card.badge = item.format.uppercase(Locale.ROOT)
+
+            val isSelected = ctx.effectiveOnlineId != null && ctx.effectiveOnlineId == item.url
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                val mpvActivity = requireActivity() as? MpvPlayerActivity
+                if (mpvActivity != null) {
+                    episode.selectedSubtitle = -1
+                    mpvActivity.applyWyzieSubtitle(item)
+                }
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        @SuppressLint("SetTextI18n")
+        private fun bindSubSourceSub(item: SubSourceSub, card: CardDraft, ctx: SubtitleBindContext) {
+            val langName = mapLanguageCode(item.lang)
+            val releaseTitle = item.releaseName.ifBlank { langName }
+            card.icon = R.drawable.ic_globe_24
+            card.title = releaseTitle
+            card.details = "SubSource • $langName"
+            card.badge = "SRT"
+
+            val isSelected = ctx.effectiveOnlineId != null && ctx.effectiveOnlineId == item.id
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                val mpvActivity = requireActivity() as? MpvPlayerActivity
+                if (mpvActivity != null) {
+                    episode.selectedSubtitle = -1
+                    mpvActivity.applySubSourceSubtitle(item)
+                }
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        @SuppressLint("SetTextI18n")
+        private fun bindOpenSubRest(item: OpenSubRestItem, card: CardDraft, ctx: SubtitleBindContext) {
+            val langName = mapLanguageCode(item.language)
+            val displayTitle = item.fileName.ifBlank { langName }
+            card.icon = R.drawable.ic_globe_24
+            card.title = displayTitle
+            card.details = "OpenSubtitles • $langName"
+
+            val ext = item.fileName.substringAfterLast('.', "").uppercase(Locale.ROOT)
+            if (ext.isNotBlank()) {
+                card.badge = ext
+            }
+
+            val isSelected = ctx.effectiveOnlineId != null && ctx.effectiveOnlineId == item.fileId.toString()
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                val mpvActivity = requireActivity() as? MpvPlayerActivity
+                if (mpvActivity != null) {
+                    episode.selectedSubtitle = -1
+                    mpvActivity.applyOpenSubRestSubtitle(item)
+                }
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        @SuppressLint("SetTextI18n")
+        private fun bindStremioSub(item: StremioSub, card: CardDraft, ctx: SubtitleBindContext) {
+            val langName = mapLanguageCode(item.lang)
+            card.icon = R.drawable.ic_globe_24
+            card.title = langName
+
+            val seInfo = currentSeasonEpisode?.let { "S${it.season}.E${it.episode}" } ?: ""
+            card.details = "OpenSubtitles • ${if (seInfo.isNotEmpty()) "$seInfo • " else ""}${item.lang}"
+
+            val isSelected = ctx.effectiveOnlineId != null && (ctx.effectiveOnlineId == item.id || ctx.effectiveOnlineId == item.url)
+            if (isSelected) {
+                card.selected = true
+            }
+
+            card.onClick = {
+                val mpvActivity = requireActivity() as? MpvPlayerActivity
+                if (mpvActivity != null) {
+                    episode.selectedSubtitle = -1
+                    mpvActivity.applyOnlineSubtitle(item, langName, "OpenSubtitles")
+                }
+                updateActiveSubtitleBadge()
+                dismiss()
+            }
+        }
+
+        fun build(item: Any, ctx: SubtitleBindContext): SubtitleCard {
+            val card = CardDraft()
+            when (item) {
+                is NoneSubtitleOption -> bindNoneOption(card, ctx)
+                is ActiveOnlineSubtitle -> bindActiveOnline(item, card, ctx)
+                is Subtitle -> if (item.language.startsWith("[Local]")) {
+                    bindLocalSubtitle(item, card, ctx)
+                } else {
+                    bindServerSubtitle(item, card, ctx)
+                }
+                is OtherServerSubtitle -> bindOtherServer(item, card, ctx)
+                is EmbeddedSubtitleTrack -> bindEmbeddedTrack(item, card, ctx)
+                is WyzieSub -> bindWyzieSub(item, card, ctx)
+                is SubSourceSub -> bindSubSourceSub(item, card, ctx)
+                is OpenSubRestItem -> bindOpenSubRest(item, card, ctx)
+                is StremioSub -> bindStremioSub(item, card, ctx)
+            }
+            return card.build()
+        }
     }
 
     override fun onDestroyView() {
         searchJob?.cancel()
-        _binding = null
-        super.onDestroyView()
+                super.onDestroyView()
     }
 }

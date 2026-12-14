@@ -1,377 +1,376 @@
 package ani.dantotsu.media
 
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.saveable.rememberSaveable
+import ani.dantotsu.ui.theme.padding
 import android.os.Bundle
-import android.text.InputFilter.LengthFilter
-import android.view.Gravity
-import android.view.LayoutInflater
-import android.view.View
-import android.view.ViewGroup
-import android.widget.ArrayAdapter
-import androidx.core.view.updateLayoutParams
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.lifecycleScope
-import ani.dantotsu.BottomSheetDialogFragment
 import ani.dantotsu.DatePickerFragment
-import ani.dantotsu.InputFilterMinMax
 import ani.dantotsu.R
 import ani.dantotsu.Refresh
+import ani.dantotsu.connections.MediaServiceType
 import ani.dantotsu.connections.PendingProgressUpdate
 import ani.dantotsu.connections.anilist.Anilist
 import ani.dantotsu.connections.anilist.api.FuzzyDate
+import ani.dantotsu.connections.comick.Comick
 import ani.dantotsu.connections.mal.MAL
-import ani.dantotsu.databinding.BottomSheetMediaListBinding
-import ani.dantotsu.navBarHeight
+import ani.dantotsu.connections.mangabaka.MangaBaka
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.snackString
 import ani.dantotsu.tryWith
-import com.google.android.material.materialswitch.MaterialSwitch
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Observer
+import ani.dantotsu.ui.components.ComposeBottomSheetFragment
+import ani.dantotsu.ui.components.SheetSurface
+import ani.dantotsu.ui.theme.PoppinsFamily
 
+/** Full list editor: status, progress, volumes, score, dates, repeats, notes, privacy and custom lists. */
+class MediaListDialogFragment : ComposeBottomSheetFragment() {
 
-class MediaListDialogFragment : BottomSheetDialogFragment() {
+    private val model: MediaDetailsViewModel by activityViewModels()
 
-    private var _binding: BottomSheetMediaListBinding? = null
-    private val binding get() = _binding!!
+    /** What the user typed, handed to the save routine. */
+    private class Form(
+        val status: String, val progress: String, val volumes: String, val score: String,
+        val rewatch: String, val notes: String,
+    )
 
-    override fun onCreateView(
-        inflater: LayoutInflater,
-        container: ViewGroup?,
-        savedInstanceState: Bundle?
-    ): View {
-        _binding = BottomSheetMediaListBinding.inflate(inflater, container, false)
-        return binding.root
+    @Composable
+    override fun Content() {
+        var media by remember { mutableStateOf(model.getMedia().value) }
+        DisposableEffect(Unit) {
+            val observer = Observer<Media?> { media = it }
+            model.getMedia().observe(this@MediaListDialogFragment, observer)
+            onDispose { model.getMedia().removeObserver(observer) }
+        }
+        SheetSurface(handle = false) {
+            val m = media
+            Box(Modifier.fillMaxWidth().navigationBarsPadding()) {
+                if (m == null) {
+                    Box(Modifier.fillMaxWidth().padding(MaterialTheme.padding.extraLarge), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                } else {
+                    Editor(m)
+                }
+                // the old layout drew the grab handle over the content, 14dp from the top
+                Box(
+                    Modifier.align(Alignment.TopCenter).padding(top = 14.dp).size(width = 32.dp, height = 4.dp)
+                        .clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.primary),
+                )
+            }
+        }
     }
 
-    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        binding.mediaListContainer.updateLayoutParams<ViewGroup.MarginLayoutParams> { bottomMargin += navBarHeight }
-        var media: Media?
-        val model: MediaDetailsViewModel by activityViewModels()
-        val scope = viewLifecycleOwner.lifecycleScope
+    @Composable
+    private fun Editor(media: Media) {
+        val statuses = remember { resources.getStringArray(R.array.status) }
+        val statusStrings = remember { statusLabels(resources, media) }
+        val total = remember { listTotal(media) }
+        val volumeTotal = remember { media.manga?.totalVolumes }
+        val rescue = remember { PrefManager.getVal<Boolean>(PrefName.RescueMode) }
+        val nonAnilist = remember { MediaServiceType.current() != MediaServiceType.ANILIST }
+        val removeList = remember { PrefManager.getCustomVal<Set<String>>("removeList", emptySet()) }
+        val start = remember { DatePickerFragment(requireActivity(), media.userStartedAt) }
+        val end = remember { DatePickerFragment(requireActivity(), media.userCompletedAt) }
+        val ed = remember { EditorState(media, statuses, statusStrings, total, volumeTotal, start, end, removeList) }
+        var otherOpen by rememberSaveable { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
 
-        model.getMedia().observe(this) { it ->
-            media = it
-            if (media != null) {
-                binding.mediaListProgressBar.visibility = View.GONE
-                binding.mediaListLayout.visibility = View.VISIBLE
+        DisposableEffect(Unit) {
+            start.dialog.setOnDismissListener { ed.startText = start.date.toStringOrEmpty() }
+            end.dialog.setOnDismissListener { ed.endText = end.date.toStringOrEmpty() }
+            onDispose {}
+        }
 
-                val statuses: Array<String> = resources.getStringArray(R.array.status)
-                val statusStrings =
-                    if (media?.manga == null) resources.getStringArray(R.array.status_anime) else resources.getStringArray(
-                        R.array.status_manga
-                    )
-                val userStatus =
-                    if (media!!.userStatus != null) statusStrings[statuses.indexOf(media!!.userStatus).coerceAtLeast(0)] else statusStrings[0]
-
-                binding.mediaListStatus.setText(userStatus)
-                binding.mediaListStatus.setAdapter(
-                    ArrayAdapter(
-                        requireContext(),
-                        R.layout.item_dropdown,
-                        statusStrings
-                    )
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(32.dp)) {
+            EditorTitle()
+            Box(Modifier.height(16.dp))
+            EditorDropdown(stringResource(R.string.status), R.drawable.ic_round_playlist_play_24, statusStrings.toList(), ed.status) { ed.pickStatus(it) }
+            Box(Modifier.height(16.dp))
+            ProgressRow(ed.progress, total, { ed.progress = it }, onPlus = { ed.plus() }, onMinus = { ed.minus() })
+            if (media.manga != null) {
+                Box(Modifier.height(16.dp))
+                EditorField(
+                    value = ed.volumes,
+                    onValueChange = { v -> if (acceptsCount(v, volumeTotal)) ed.volumes = v },
+                    label = stringResource(R.string.volume_progress),
+                    icon = R.drawable.ic_round_add_circle_outline_24,
+                    keyboardType = KeyboardType.Number,
+                    suffix = "/ ${volumeTotal ?: '?'}",
+                    modifier = Modifier.fillMaxWidth(),
                 )
-
-
-                var total: Int? = null
-                binding.mediaListProgress.setText(if (media!!.userProgress != null) media!!.userProgress.toString() else "")
-                if (media!!.anime != null) if (media!!.anime!!.totalEpisodes != null) {
-                    total = media!!.anime!!.totalEpisodes!!;
-                    binding.mediaListProgress.filters =
-                        arrayOf(
-                            InputFilterMinMax(0.0, total.toDouble(), binding.mediaListStatus),
-                            LengthFilter(total.toString().length)
-                        )
-                } else if (media!!.manga != null) if (media!!.manga!!.totalChapters != null) {
-                    total = media!!.manga!!.totalChapters!!;
-                    binding.mediaListProgress.filters =
-                        arrayOf(
-                            InputFilterMinMax(0.0, total.toDouble(), binding.mediaListStatus),
-                            LengthFilter(total.toString().length)
-                        )
+            }
+            Box(Modifier.height(16.dp))
+            ScoreField(ed.score) { ed.score = it }
+            Box(Modifier.height(16.dp))
+            Row {
+                EditorPickerField(stringResource(R.string.started_at), ed.startText, R.drawable.ic_round_date_range_24, Modifier.weight(1f)) {
+                    tryWith(false) { if (!start.dialog.isShowing) start.dialog.show() }
                 }
-                binding.mediaListProgressLayout.suffixText = " / ${total ?: '?'}"
-                binding.mediaListProgressLayout.suffixTextView.updateLayoutParams {
-                    height = ViewGroup.LayoutParams.MATCH_PARENT
+                Box(Modifier.width(16.dp))
+                EditorPickerField(stringResource(R.string.completed_at), ed.endText, null, Modifier.weight(1f)) {
+                    tryWith(false) { if (!end.dialog.isShowing) end.dialog.show() }
                 }
-                binding.mediaListProgressLayout.suffixTextView.gravity = Gravity.CENTER
-
-                val volumeTotal = media?.manga?.totalVolumes
-                if (media?.manga != null) {
-                    binding.mediaListVolumeProgressLayout.visibility = View.VISIBLE
-                    binding.mediaListVolumeProgress.setText(
-                        media?.userProgressVolumes?.toString() ?: ""
-                    )
-                    if (volumeTotal != null) {
-                        binding.mediaListVolumeProgress.filters = arrayOf(
-                            InputFilterMinMax(0.0, volumeTotal.toDouble()),
-                            LengthFilter(volumeTotal.toString().length)
-                        )
-                    }
-                    binding.mediaListVolumeProgressLayout.suffixText = " / ${volumeTotal ?: "?"}"
-                    binding.mediaListVolumeProgressLayout.suffixTextView.updateLayoutParams {
-                        height = ViewGroup.LayoutParams.MATCH_PARENT
-                    }
-                    binding.mediaListVolumeProgressLayout.suffixTextView.gravity = Gravity.CENTER
-                } else {
-                    binding.mediaListVolumeProgressLayout.visibility = View.GONE
-                }
-
-                binding.mediaListScore.setText(
-                    if (media!!.userScore != 0) media!!.userScore.div(
-                        10.0
-                    ).toString() else ""
+            }
+            Box(Modifier.height(16.dp))
+            OtherHeader(otherOpen) { otherOpen = !otherOpen }
+            if (otherOpen) {
+                OtherSection(
+                    media, ed.rewatch, { ed.rewatch = it }, ed.notes, { ed.notes = it }, ed.private, { ed.private = it },
+                    ed.hide, { ed.hide = it; ed.hideChanged = true }, ed.custom, !rescue && !nonAnilist,
                 )
-                binding.mediaListScore.filters =
-                    arrayOf(InputFilterMinMax(0.0, 10.0), LengthFilter(10.0.toString().length))
-                binding.mediaListScoreLayout.suffixTextView.updateLayoutParams {
-                    height = ViewGroup.LayoutParams.MATCH_PARENT
-                }
-                binding.mediaListScoreLayout.suffixTextView.gravity = Gravity.CENTER
-
-                val start = DatePickerFragment(requireActivity(), media!!.userStartedAt)
-                val end = DatePickerFragment(requireActivity(), media!!.userCompletedAt)
-                binding.mediaListStart.setText(media!!.userStartedAt.toStringOrEmpty())
-                binding.mediaListStart.setOnClickListener {
-                    tryWith(false) {
-                        if (!start.dialog.isShowing) start.dialog.show()
-                    }
-                }
-                binding.mediaListStart.setOnFocusChangeListener { _, b ->
-                    tryWith(false) {
-                        if (b && !start.dialog.isShowing) start.dialog.show()
-                    }
-                }
-                binding.mediaListEnd.setText(media!!.userCompletedAt.toStringOrEmpty())
-                binding.mediaListEnd.setOnClickListener {
-                    tryWith(false) {
-                        if (!end.dialog.isShowing) end.dialog.show()
-                    }
-                }
-                binding.mediaListEnd.setOnFocusChangeListener { _, b ->
-                    tryWith(false) {
-                        if (b && !end.dialog.isShowing) end.dialog.show()
-                    }
-                }
-                start.dialog.setOnDismissListener { _binding?.mediaListStart?.setText(start.date.toStringOrEmpty()) }
-                end.dialog.setOnDismissListener { _binding?.mediaListEnd?.setText(end.date.toStringOrEmpty()) }
-
-
-                fun onComplete() {
-                    if (total != null) binding.mediaListProgress.setText(total.toString())
-                    if (volumeTotal != null) {
-                        binding.mediaListVolumeProgress.setText(volumeTotal.toString())
-                    }
-                    if (start.date.year == null) {
-                        start.date = FuzzyDate().getToday()
-                        binding.mediaListStart.setText(start.date.toString())
-                    }
-                    end.date = FuzzyDate().getToday()
-                    binding.mediaListEnd.setText(end.date.toString())
-                }
-
-                var startBackupDate: FuzzyDate? = null
-                var endBackupDate: FuzzyDate? = null
-                var progressBackup: String? = null
-                binding.mediaListStatus.setOnItemClickListener { _, _, i, _ ->
-                    if (i == 2 && total != null) {
-                        startBackupDate = start.date
-                        endBackupDate = end.date
-                        progressBackup = binding.mediaListProgress.text.toString()
-                        onComplete()
-                    } else {
-                        if (progressBackup != null) binding.mediaListProgress.setText(progressBackup)
-                        if (startBackupDate != null) {
-                            binding.mediaListStart.setText(startBackupDate.toStringOrEmpty())
-                            start.date = startBackupDate
-                        }
-                        if (endBackupDate != null) {
-                            binding.mediaListEnd.setText(endBackupDate.toStringOrEmpty())
-                            end.date = endBackupDate
-                        }
-                    }
-                }
-
-                binding.mediaListIncrement.setOnClickListener {
-                    if (binding.mediaListStatus.text.toString() == statusStrings[0]) binding.mediaListStatus.setText(
-                        statusStrings[1],
-                        false
-                    )
-                    val init =
-                        if (binding.mediaListProgress.text.toString() != "") binding.mediaListProgress.text.toString()
-                            .toInt() else 0
-                    if (init < (total ?: 5000)) {
-                        val progressText = "${init + 1}"
-                        binding.mediaListProgress.setText(progressText)
-                    }
-                    if (total != null && init + 1 == total) {
-                        binding.mediaListStatus.setText(statusStrings[2], false)
-                        onComplete()
-                    }
-                }
-
-                binding.mediaListDecrement.setOnClickListener {
-                    val init =
-                        if (binding.mediaListProgress.text.toString() != "") binding.mediaListProgress.text.toString()
-                            .toInt() else 0
-                    if (init > 0) {
-                        val progressText = "${init - 1}"
-                        binding.mediaListProgress.setText(progressText)
-                    }
-                }
-
-                val isRescueMode = PrefManager.getVal<Boolean>(PrefName.RescueMode)
-                if (isRescueMode) {
-                    binding.mediaListPrivate.apply { (parent as? ViewGroup)?.removeView(this) }
-                } else {
-                    binding.mediaListPrivate.visibility = View.VISIBLE
-                }
-                binding.mediaListPrivate.isChecked = media?.isListPrivate ?: false
-                binding.mediaListPrivate.setOnCheckedChangeListener { _, checked ->
-                    media?.isListPrivate = checked
-                }
-                val removeList = PrefManager.getCustomVal<Set<String>>("removeList", emptySet())
-                var remove: Boolean? = null
-                binding.mediaListShow.isChecked = media?.id?.toString() in removeList
-                binding.mediaListShow.setOnCheckedChangeListener { _, checked ->
-                    remove = checked
-                }
-                media?.userRepeat?.apply {
-                    binding.mediaListRewatch.setText(this.toString())
-                }
-
-                media?.notes?.apply {
-                    binding.mediaListNotes.setText(this)
-                }
-
-                if (media?.inCustomListsOf?.isEmpty() != false || isRescueMode)
-                    binding.mediaListAddCustomList.apply {
-                        (parent as? ViewGroup)?.removeView(this)
-                    }
-
-                if (!isRescueMode) {
-                    media?.inCustomListsOf?.forEach {
-                        MaterialSwitch(requireContext()).apply {
-                            isChecked = it.value
-                            text = it.key
-                            setOnCheckedChangeListener { _, isChecked ->
-                                media?.inCustomListsOf?.put(it.key, isChecked)
-                            }
-                            binding.mediaListCustomListContainer.addView(this)
-                        }
-                    }
-                }
-
-
-                binding.mediaListSave.setOnClickListener {
-                    val progressText = binding.mediaListProgress.text.toString()
-                    val scoreText = binding.mediaListScore.text.toString()
-                    val statusText = binding.mediaListStatus.text.toString()
-                    val rewatchText = binding.mediaListRewatch.text?.toString()
-                    val notesText = binding.mediaListNotes.text?.toString()
+            }
+            Box(Modifier.height(16.dp))
+            DeleteSaveRow(
+                onDelete = { scope.launch { deleteListEntry(media, scope) { dismissAllowingStateLoss() } } },
+                onSave = {
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            if (media != null) {
-                                val progress =
-                                    _binding?.mediaListProgress?.text.toString().toIntOrNull()
-                                val score =
-                                    (_binding?.mediaListScore?.text.toString().toDoubleOrNull()
-                                        ?.times(10))?.toInt()
-                                val progressVolumes =
-                                    _binding?.mediaListVolumeProgress?.text.toString().toIntOrNull()
-                                val status =
-                                    statuses[statusStrings.indexOf(statusText).coerceAtLeast(0)]
-                                val rewatch = rewatchText?.toIntOrNull()
-                                val notes = notesText
-                                val startD = start.date
-                                val endD = end.date
-                                val rescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
-                                if (rescueMode) {
-                                    val pending = PendingProgressUpdate(
-                                        mediaId = media!!.id,
-                                        idMAL = media!!.idMAL,
-                                        isAnime = media!!.anime != null,
-                                        progress = progress ?: 0,
-                                        status = status,
-                                        score = score,
-                                        rewatch = rewatch,
-                                        notes = notes,
-                                        isPrivate = media?.isListPrivate ?: false,
-                                        startDate = startD,
-                                        endDate = endD,
-                                        customLists = media?.inCustomListsOf
-                                            ?.mapNotNull { if (it.value) it.key else null },
-                                    )
-                                    val existing: List<PendingProgressUpdate> =
-                                        PrefManager.getVal(PrefName.PendingProgressUpdates, listOf())
-                                    val updated = existing.filterNot { it.mediaId == media!!.id } + pending
-                                    PrefManager.setVal(PrefName.PendingProgressUpdates, updated)
-                                } else {
-                                    Anilist.mutation.editList(
-                                        mediaID = media!!.id,
-                                        progress = progress,
-                                        progressVolumes = progressVolumes,
-                                        score = score,
-                                        repeat = rewatch,
-                                        notes = notes,
-                                        status = status,
-                                        private = media?.isListPrivate ?: false,
-                                        startedAt = startD,
-                                        completedAt = endD,
-                                        customList = media?.inCustomListsOf?.mapNotNull { if (it.value) it.key else null }
-                                    )
-                                }
-                                MAL.query.editList(
-                                    media!!.idMAL,
-                                    media!!.anime != null,
-                                    progress,
-                                    score,
-                                    status,
-                                    rewatch,
-                                    startD,
-                                    endD
-                                )
-                            }
-                        }
-                        if (remove == true) {
-                            PrefManager.setCustomVal("removeList", removeList.plus(media!!.id.toString()))
-                        } else if (remove == false) {
-                            PrefManager.setCustomVal("removeList", removeList.minus(media!!.id.toString()))
+                        executeSaveMedia(media, statuses, statusStrings, Form(ed.status, ed.progress, ed.volumes, ed.score, ed.rewatch, ed.notes), start.date, end.date)
+                        if (ed.hideChanged) {
+                            PrefManager.setCustomVal(
+                                "removeList",
+                                if (ed.hide) removeList.plus(media.id.toString()) else removeList.minus(media.id.toString())
+                            )
                         }
                         Refresh.all()
                         snackString(getString(R.string.list_updated))
                         dismissAllowingStateLoss()
                     }
-                }
+                },
+            )
+        }
+    }
 
-                binding.mediaListDelete.setOnClickListener {
-                    scope.launch {
-                        media?.deleteFromList(scope, onSuccess = {
-                            Refresh.all()
-                            snackString(getString(R.string.deleted_from_list))
-                            dismissAllowingStateLoss()
-                        }, onError = { e ->
-                            withContext(Dispatchers.Main) {
-                                snackString(
-                                    getString(
-                                        R.string.delete_fail_reason, e.message
-                                    )
-                                )
-                            }
-                        }, onNotFound = {
-                            snackString(getString(R.string.no_list_id))
-                        })
+    private class EditorState(
+        media: Media,
+        private val statuses: Array<String>,
+        private val statusStrings: Array<String>,
+        private val total: Int?,
+        private val volumeTotal: Int?,
+        private val start: DatePickerFragment,
+        private val end: DatePickerFragment,
+        removeList: Set<String>,
+    ) {
+        var status by mutableStateOf(initialStatus(media, statuses, statusStrings))
+        var progress by mutableStateOf(media.userProgress?.toString() ?: "")
+        var volumes by mutableStateOf(media.userProgressVolumes?.toString() ?: "")
+        var score by mutableStateOf(initialScore(media))
+        var startText by mutableStateOf(media.userStartedAt.toStringOrEmpty())
+        var endText by mutableStateOf(media.userCompletedAt.toStringOrEmpty())
+        var rewatch by mutableStateOf(media.userRepeat.toString())
+        var notes by mutableStateOf(media.notes ?: "")
+        var private by mutableStateOf(media.isListPrivate)
+        var hide by mutableStateOf(media.id.toString() in removeList)
+        var hideChanged by mutableStateOf(false)
+        val custom = mutableStateMapOf<String, Boolean>().apply { media.inCustomListsOf?.let { putAll(it) } }
+        private val maxLimit = total ?: 5000
+        private var startBackupDate: FuzzyDate? = null
+        private var endBackupDate: FuzzyDate? = null
+        private var progressBackup: String? = null
 
-                    }
+        private fun onComplete() {
+            if (total != null) progress = total.toString()
+            if (volumeTotal != null) volumes = volumeTotal.toString()
+            if (start.date.year == null) {
+                start.date = FuzzyDate().getToday()
+                startText = start.date.toString()
+            }
+            end.date = FuzzyDate().getToday()
+            endText = end.date.toString()
+        }
+
+        fun pickStatus(picked: String) {
+            val i = statusStrings.indexOf(picked)
+            status = picked
+            if (i == 2 && total != null) {
+                startBackupDate = start.date
+                endBackupDate = end.date
+                progressBackup = progress
+                onComplete()
+            } else {
+                restoreBackups()
+            }
+        }
+
+        private fun restoreBackups() {
+            progressBackup?.let { progress = it }
+            startBackupDate?.let { startText = it.toStringOrEmpty(); start.date = it }
+            endBackupDate?.let { endText = it.toStringOrEmpty(); end.date = it }
+        }
+
+        fun plus() {
+            if (status == statusStrings[0]) status = statusStrings[1]
+            val init = progress.toIntOrNull() ?: 0
+            if (init < maxLimit) progress = "${init + 1}"
+            if (total != null && init + 1 == total) {
+                status = statusStrings[2]
+                onComplete()
+            }
+        }
+
+        fun minus() {
+            val init = progress.toIntOrNull() ?: 0
+            if (init > 0) progress = "${init - 1}"
+        }
+    }
+
+    @Composable
+    private fun OtherSection(
+        media: Media,
+        rewatch: String, onRewatch: (String) -> Unit,
+        notes: String, onNotes: (String) -> Unit,
+        private: Boolean, onPrivate: (Boolean) -> Unit,
+        hide: Boolean, onHide: (Boolean) -> Unit,
+        custom: MutableMap<String, Boolean>,
+        anilistFeatures: Boolean,
+    ) {
+        EditorField(
+            value = rewatch,
+            onValueChange = { v -> if (v.isEmpty() || v.toIntOrNull() != null) onRewatch(v.take(4)) },
+            label = stringResource(R.string.total_repeats),
+            icon = R.drawable.ic_round_refresh_24,
+            keyboardType = KeyboardType.Number,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Box(Modifier.height(16.dp))
+        EditorField(
+            value = notes, onValueChange = onNotes, label = stringResource(R.string.note),
+            icon = R.drawable.ic_round_edit_note_24, singleLine = false, modifier = Modifier.fillMaxWidth(),
+        )
+        if (anilistFeatures) { Box(Modifier.height(16.dp)); EditorSwitch(stringResource(R.string.list_private), private) { onPrivate(it); media.isListPrivate = it } }
+        Box(Modifier.height(16.dp))
+        EditorSwitch(stringResource(R.string.hide_in_home_screen), hide) { onHide(it) }
+        if (anilistFeatures && custom.isNotEmpty()) {
+            Text(
+                stringResource(R.string.custom_lists),
+                color = MaterialTheme.colorScheme.primary,
+                style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp),
+                modifier = Modifier.fillMaxWidth().height(48.dp).wrapContentHeight(Alignment.CenterVertically),
+            )
+            custom.keys.toList().forEach { key ->
+                EditorSwitch(key, custom[key] == true) {
+                    custom[key] = it
+                    media.inCustomListsOf?.put(key, it)
                 }
             }
         }
     }
 
-    override fun onDestroyView() {
-        super.onDestroyView()
-        _binding = null
+    private suspend fun executeSaveMedia(
+        media: Media,
+        statuses: Array<String>,
+        statusStrings: Array<String>,
+        f: Form,
+        startD: FuzzyDate,
+        endD: FuzzyDate
+    ) = withContext(Dispatchers.IO) {
+        val progress = f.progress.toIntOrNull()
+        val score = f.score.toDoubleOrNull()?.times(10)?.toInt()
+        val progressVolumes = f.volumes.toIntOrNull()
+        val statusText = f.status
+        val status = statuses[statusStrings.indexOf(statusText).coerceAtLeast(0)]
+        val rewatch = f.rewatch.toIntOrNull()
+        val notes = f.notes
+        val rescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
+        media.userStatus = status
+        media.userProgress = progress
+        if (score != null) media.userScore = score
+
+        if (rescueMode && media.id > 0) {
+            val pending = PendingProgressUpdate(
+                mediaId = media.id,
+                idMAL = media.idMAL,
+                isAnime = media.anime != null,
+                progress = progress ?: 0,
+                status = status,
+                score = score,
+                rewatch = rewatch,
+                notes = notes,
+                isPrivate = media.isListPrivate,
+                startDate = startD,
+                endDate = endD,
+                customLists = media.inCustomListsOf?.mapNotNull { if (it.value) it.key else null },
+            )
+            val existing: List<PendingProgressUpdate> =
+                PrefManager.getVal(PrefName.PendingProgressUpdates, listOf())
+            val updated = existing.filterNot { it.mediaId == media.id } + pending
+            PrefManager.setVal(PrefName.PendingProgressUpdates, updated)
+        } else if (Anilist.token != null && media.id > 0) {
+            Anilist.mutation.editList(
+                mediaID = media.id,
+                progress = progress,
+                progressVolumes = progressVolumes,
+                score = score,
+                repeat = rewatch,
+                notes = notes,
+                status = status,
+                private = media.isListPrivate,
+                startedAt = startD,
+                completedAt = endD,
+                customList = media.inCustomListsOf?.mapNotNull { if (it.value) it.key else null }
+            )
+        }
+        MAL.query.editList(
+            media.idMAL,
+            media.anime != null,
+            progress,
+            score,
+            status,
+            rewatch,
+            startD,
+            endD
+        )
+        if (media.anime == null) {
+            val scoreOutOfTen = score?.div(10.0)
+            if (MangaBaka.token != null) {
+                MangaBaka.query.editList(media, status, progress, scoreOutOfTen)
+            }
+            if (Comick.token != null) {
+                Comick.query.editList(media, status, progress, scoreOutOfTen)
+            }
+        }
     }
 }

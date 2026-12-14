@@ -47,179 +47,9 @@ object LnReaderJsEngine {
             val jsoupElements = mutableMapOf<Int, org.jsoup.nodes.Element>()
             var elementCounter = 0
 
-            qjs.set("__dantotsuJsoup", JsoupBridge::class.java, object : JsoupBridge {
-                override fun parse(html: String): Int {
-                    val doc = org.jsoup.Jsoup.parse(html)
-                    val id = ++elementCounter
-                    jsoupElements[id] = doc
-                    return id
-                }
-                override fun select(nodeIdsJson: String, selector: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val resultIds = mutableListOf<Int>()
-                    for (id in ids) {
-                        val node = jsoupElements[id] ?: continue
-                        try {
-                            val elements = node.select(selector)
-                            for (el in elements) {
-                                val newId = ++elementCounter
-                                jsoupElements[newId] = el
-                                resultIds.add(newId)
-                            }
-                        } catch (e: Exception) {
-                            Logger.log("Jsoup select error for '$selector': ${e.message}")
-                        }
-                    }
-                    return Json.encodeToString(resultIds)
-                }
-                override fun text(nodeIdsJson: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    return ids.mapNotNull { jsoupElements[it]?.text() }.joinToString("")
-                }
-                override fun attr(nodeIdsJson: String, attr: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    return jsoupElements[ids.firstOrNull()]?.attr(attr) ?: ""
-                }
-                override fun html(nodeIdsJson: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    return ids.mapNotNull { jsoupElements[it]?.html() }.joinToString("\n")
-                }
-                override fun outerHtml(nodeIdsJson: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    return ids.mapNotNull { jsoupElements[it]?.outerHtml() }.joinToString("\n")
-                }
-                override fun remove(nodeIdsJson: String) {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    ids.forEach { jsoupElements[it]?.remove() }
-                }
-                override fun removeAttr(nodeIdsJson: String, attr: String) {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    ids.forEach { jsoupElements[it]?.removeAttr(attr) }
-                }
-                override fun setAttr(nodeIdsJson: String, attr: String, value: String) {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    ids.forEach { jsoupElements[it]?.attr(attr, value) }
-                }
-                override fun addClass(nodeIdsJson: String, className: String) {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    ids.forEach { jsoupElements[it]?.addClass(className) }
-                }
-                override fun removeClass(nodeIdsJson: String, className: String) {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    ids.forEach { jsoupElements[it]?.removeClass(className) }
-                }
-                override fun next(nodeIdsJson: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val resultIds = mutableListOf<Int>()
-                    for (id in ids) {
-                        jsoupElements[id]?.nextElementSibling()?.let {
-                            val newId = ++elementCounter
-                            jsoupElements[newId] = it
-                            resultIds.add(newId)
-                        }
-                    }
-                    return Json.encodeToString(resultIds)
-                }
-                override fun prev(nodeIdsJson: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val resultIds = mutableListOf<Int>()
-                    for (id in ids) {
-                        jsoupElements[id]?.previousElementSibling()?.let {
-                            val newId = ++elementCounter
-                            jsoupElements[newId] = it
-                            resultIds.add(newId)
-                        }
-                    }
-                    return Json.encodeToString(resultIds)
-                }
-                override fun parent(nodeIdsJson: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val resultIds = mutableListOf<Int>()
-                    for (id in ids) {
-                        jsoupElements[id]?.parent()?.let {
-                            val newId = ++elementCounter
-                            jsoupElements[newId] = it
-                            resultIds.add(newId)
-                        }
-                    }
-                    return Json.encodeToString(resultIds)
-                }
-                override fun parents(nodeIdsJson: String, selector: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val resultIds = mutableListOf<Int>()
-                    for (id in ids) {
-                        val node = jsoupElements[id] ?: continue
-                        val pList = if (selector.isNotBlank()) node.parents().select(selector) else node.parents()
-                        for (el in pList) {
-                            val newId = ++elementCounter
-                            jsoupElements[newId] = el
-                            resultIds.add(newId)
-                        }
-                    }
-                    return Json.encodeToString(resultIds)
-                }
-                override fun closest(nodeIdsJson: String, selector: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val resultIds = mutableListOf<Int>()
-                    for (id in ids) {
-                        var curr = jsoupElements[id]
-                        while (curr != null) {
-                            if (selector.isBlank() || curr.`is`(selector)) {
-                                val newId = ++elementCounter
-                                jsoupElements[newId] = curr
-                                resultIds.add(newId)
-                                break
-                            }
-                            curr = curr.parent()
-                        }
-                    }
-                    return Json.encodeToString(resultIds)
-                }
-                override fun children(nodeIdsJson: String, selector: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val resultIds = mutableListOf<Int>()
-                    for (id in ids) {
-                        val node = jsoupElements[id] ?: continue
-                        val ch = if (selector.isNotBlank()) node.children().select(selector) else node.children()
-                        for (el in ch) {
-                            val newId = ++elementCounter
-                            jsoupElements[newId] = el
-                            resultIds.add(newId)
-                        }
-                    }
-                    return Json.encodeToString(resultIds)
-                }
-                override fun siblings(nodeIdsJson: String, selector: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val resultIds = mutableListOf<Int>()
-                    for (id in ids) {
-                        val node = jsoupElements[id] ?: continue
-                        val sibs = if (selector.isNotBlank()) node.siblingElements().select(selector) else node.siblingElements()
-                        for (el in sibs) {
-                            val newId = ++elementCounter
-                            jsoupElements[newId] = el
-                            resultIds.add(newId)
-                        }
-                    }
-                    return Json.encodeToString(resultIds)
-                }
-                override fun hasClass(nodeIdsJson: String, className: String): Boolean {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    return ids.any { jsoupElements[it]?.hasClass(className) == true }
-                }
-                override fun attrs(nodeIdsJson: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    val element = jsoupElements[ids.firstOrNull()] ?: return "{}"
-                    val map = element.attributes().associate { it.key to it.value }
-                    return Json.encodeToString(map)
-                }
-                override fun tagName(nodeIdsJson: String): String {
-                    val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
-                    return jsoupElements[ids.firstOrNull()]?.tagName() ?: ""
-                }
-            })
+            registerJsoupBridge(qjs, jsoupElements)
 
-            qjs.set("__dantotsuFetch", FetchBridge::class.java, object : FetchBridge {
+                        qjs.set("__dantotsuFetch", FetchBridge::class.java, object : FetchBridge {
                 override fun fetch(url: String, method: String, headersJson: String, body: String?): String {
                     return executeFetch(url, method, headersJson, body)
                 }
@@ -291,6 +121,11 @@ object LnReaderJsEngine {
                         var fn = target["$method"];
                         if (typeof fn !== "function") throw new Error("Method '$method' not found on plugin '$pluginId'");
                         var args = JSON.parse(${Json.encodeToString(argsJson)});
+                        if (args && args.length > 1 && typeof args[1] === "object" && args[1] !== null) {
+                            if (!args[1].filters && target.filters) {
+                                args[1].filters = target.filters;
+                            }
+                        }
                         var p = Promise.resolve(fn.apply(target, args));
                         p.then(
                             function(r) {
@@ -314,7 +149,7 @@ object LnReaderJsEngine {
             var isDone = false
             var iterations = 0
             while (!isDone && iterations < 500) {
-                isDone = (qjs.evaluate("globalThis.__callDone === true") as? Boolean) == true
+                isDone = qjs.evaluate("globalThis.__callDone === true") as? Boolean == true
                 iterations++
             }
 
@@ -571,6 +406,7 @@ const require = (pkg) => {
         case "@libs/novelStatus": return { NovelStatus: NovelStatus };
         case "@libs/isAbsoluteUrl": return { isUrlAbsolute: isUrlAbsolute };
         case "@libs/filterInputs": return { FilterTypes, isPickerValue, isCheckboxValue, isSwitchValue, isTextValue, isXCheckboxValue };
+        case "@libs/pluginError": return { PluginError: PluginError };
         case "@libs/defaultCover": return { defaultCover: defaultCover };
         case "@libs/aes":         return { gcm: gcm };
         case "@libs/utils":       return { utf8ToBytes: utf8ToBytes, bytesToUtf8: bytesToUtf8 };
@@ -878,32 +714,65 @@ if (typeof Object.assign !== 'function') {
     };
 }
 
-// URLSearchParams polyfill
+// URLSearchParams polyfill (keeps repeated keys, like the real one)
 function URLSearchParams(init) {
-    this._params = {};
+    this._list = [];
+    var self = this;
     if (typeof init === "string") {
         init.replace(/^\?/,"").split("&").forEach(function(p) {
-            var kv = p.split("=");
-            if (kv[0]) this._params[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || "");
-        }.bind(this));
+            if (!p) return;
+            var i = p.indexOf("=");
+            var k = i < 0 ? p : p.slice(0, i);
+            var v = i < 0 ? "" : p.slice(i + 1);
+            try { self._list.push([decodeURIComponent(k.replace(/\+/g," ")), decodeURIComponent(v.replace(/\+/g," "))]); } catch (e) { self._list.push([k, v]); }
+        });
     } else if (init && typeof init === "object") {
-        for (var key in init) {
-            if (init.hasOwnProperty(key) && init[key] !== undefined && init[key] !== null) {
-                this._params[key] = String(init[key]);
+        if (Array.isArray(init)) {
+            init.forEach(function(kv) { self._list.push([String(kv[0]), String(kv[1])]); });
+        } else if (init._list) {
+            init._list.forEach(function(kv) { self._list.push([kv[0], kv[1]]); });
+        } else {
+            for (var key in init) {
+                if (init.hasOwnProperty(key) && init[key] !== undefined && init[key] !== null) {
+                    self._list.push([key, String(init[key])]);
+                }
             }
         }
     }
 }
-URLSearchParams.prototype.append = function(k,v){ this._params[k]=String(v); };
-URLSearchParams.prototype.get = function(k){ return this._params.hasOwnProperty(k) ? this._params[k] : null; };
-URLSearchParams.prototype.set = function(k,v){ this._params[k]=String(v); };
-URLSearchParams.prototype.delete = function(k){ delete this._params[k]; };
-URLSearchParams.prototype.has = function(k){ return this._params.hasOwnProperty(k); };
-URLSearchParams.prototype.toString = function(){
-    return Object.keys(this._params).map(function(k) {
-        return encodeURIComponent(k)+"="+encodeURIComponent(this._params[k]);
-    }.bind(this)).join("&");
+URLSearchParams.prototype.append = function(k,v){ this._list.push([String(k), String(v)]); };
+URLSearchParams.prototype.get = function(k){ for (var i=0;i<this._list.length;i++) if (this._list[i][0]===k) return this._list[i][1]; return null; };
+URLSearchParams.prototype.getAll = function(k){ return this._list.filter(function(kv){return kv[0]===k;}).map(function(kv){return kv[1];}); };
+URLSearchParams.prototype.set = function(k,v){
+    k = String(k); v = String(v);
+    var found = false;
+    this._list = this._list.filter(function(kv) {
+        if (kv[0] !== k) return true;
+        if (found) return false;
+        found = true; kv[1] = v; return true;
+    });
+    if (!found) this._list.push([k, v]);
 };
+URLSearchParams.prototype.delete = function(k){ this._list = this._list.filter(function(kv){return kv[0]!==k;}); };
+URLSearchParams.prototype.has = function(k){ return this._list.some(function(kv){return kv[0]===k;}); };
+URLSearchParams.prototype.forEach = function(fn){ this._list.forEach(function(kv){ fn(kv[1], kv[0]); }); };
+URLSearchParams.prototype.keys = function(){ return this._list.map(function(kv){return kv[0];}); };
+URLSearchParams.prototype.values = function(){ return this._list.map(function(kv){return kv[1];}); };
+URLSearchParams.prototype.entries = function(){ return this._list.map(function(kv){return [kv[0], kv[1]];}); };
+URLSearchParams.prototype.toString = function(){
+    return this._list.map(function(kv) {
+        return encodeURIComponent(kv[0])+"="+encodeURIComponent(kv[1]);
+    }).join("&");
+};
+
+function PluginError(message) {
+    var e = new Error(message);
+    this.name = "PluginError";
+    this.message = message;
+    this.stack = e.stack;
+}
+PluginError.prototype = Object.create(Error.prototype);
+PluginError.prototype.constructor = PluginError;
 
 // FormData polyfill with URL-encoded serialization
 function FormData() { this._data = []; }
@@ -920,6 +789,8 @@ function URL(href, base) {
     this.protocol = m[1]; this.host = m[2]; this.pathname = m[3]||"/";
     this.search = m[4]||""; this.hash = m[5]||"";
     this.href = href;
+    this.origin = this.protocol + "//" + this.host;
+    this.hostname = this.host.replace(/:\d+$/, "");
     this.searchParams = new URLSearchParams(this.search);
 }
 """.trimIndent()
@@ -937,16 +808,77 @@ String.prototype.substringBetween = function(l,r){
 """.trimIndent()
 
     private val FETCH_BRIDGE_JS = """
+class Headers {
+    constructor(obj) {
+        this._map = {};
+        if (obj) {
+            if (obj instanceof Headers) {
+                for (var k in obj._map) this._map[k] = obj._map[k];
+            } else if (typeof obj === 'object') {
+                for (var k in obj) {
+                    if (Object.prototype.hasOwnProperty.call(obj, k)) {
+                        this._map[String(k).toLowerCase()] = String(obj[k]);
+                    }
+                }
+            }
+        }
+    }
+    get(name) {
+        if (!name) return null;
+        var v = this._map[String(name).toLowerCase()];
+        return v === undefined ? null : v;
+    }
+    has(name) {
+        return Object.prototype.hasOwnProperty.call(this._map, String(name).toLowerCase());
+    }
+    set(name, value) {
+        this._map[String(name).toLowerCase()] = String(value);
+    }
+    append(name, value) {
+        var key = String(name).toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(this._map, key)) {
+            this._map[key] += ", " + value;
+        } else {
+            this._map[key] = String(value);
+        }
+    }
+    delete(name) {
+        delete this._map[String(name).toLowerCase()];
+    }
+    forEach(fn) {
+        for (var k in this._map) fn(this._map[k], k, this);
+    }
+    entries() {
+        var map = this._map;
+        return Object.keys(map).map(function(k) { return [k, map[k]]; });
+    }
+    toJSON() {
+        return this._map;
+    }
+}
+globalThis.Headers = Headers;
+
 var fetchApi = function(url, init) {
     var method = (init && init.method) ? init.method.toUpperCase() : "GET";
-    var headers = (init && init.headers) ? JSON.parse(JSON.stringify(init.headers)) : {};
+    var headersObj = {};
+    if (init && init.headers) {
+        if (init.headers instanceof Headers) {
+            headersObj = init.headers.toJSON();
+        } else if (typeof init.headers === 'object') {
+            for (var hk in init.headers) {
+                if (Object.prototype.hasOwnProperty.call(init.headers, hk)) {
+                    headersObj[String(hk).toLowerCase()] = String(init.headers[hk]);
+                }
+            }
+        }
+    }
     var body = null;
     
     if (init && init.body) {
         if (init.body instanceof FormData) {
             body = init.body.toString();
-            var hasContentType = Object.keys(headers).some(function(k) { return k.toLowerCase() === 'content-type'; });
-            if (!hasContentType) headers['content-type'] = 'application/x-www-form-urlencoded';
+            var hasContentType = Object.keys(headersObj).some(function(k) { return k.toLowerCase() === 'content-type'; });
+            if (!hasContentType) headersObj['content-type'] = 'application/x-www-form-urlencoded';
         } else if (typeof init.body === "string") {
             body = init.body;
         } else {
@@ -955,28 +887,20 @@ var fetchApi = function(url, init) {
     }
     
     if (init && init.referrer) {
-        headers['Referer'] = init.referrer;
+        headersObj['referer'] = init.referrer;
     }
     
-    var headersJson = JSON.stringify(headers);
+    var headersJson = JSON.stringify(headersObj);
     var resultStr = __dantotsuFetch.fetch(url, method, headersJson, body);
     var result = JSON.parse(resultStr);
-    var responseHeaders = result.headers || {};
-    responseHeaders.get = function(key) {
-        if (!key) return null;
-        var lk = key.toLowerCase();
-        for (var k in result.headers) {
-            if (k.toLowerCase() === lk) return result.headers[k];
-        }
-        return null;
-    };
+    var respHeaders = new Headers(result.headers || {});
     return Promise.resolve({
         status: result.statusCode,
         statusText: result.reasonPhrase,
         ok: result.statusCode >= 200 && result.statusCode < 300,
         url: result.url || url,
-        headers: responseHeaders,
-        text: function() { return Promise.resolve(result.body); },
+        headers: respHeaders,
+        text: function() { return Promise.resolve(result.body || ""); },
         json: function() { 
             try {
                 return Promise.resolve(JSON.parse(result.body));
@@ -984,16 +908,24 @@ var fetchApi = function(url, init) {
                 return Promise.resolve({});
             }
         },
-        body: result.body
+        body: result.body || ""
     });
 };
 
 var fetchText = function(url, init) {
-    return fetchApi(url, init).then(function(res) { return res.text(); });
+    return fetchApi(url, init).then(function(res) { 
+        return res.text(); 
+    }).catch(function() { 
+        return ""; 
+    });
 };
 
 var fetch = fetchApi;
 globalThis.fetch = fetchApi;
+globalThis.TextEncoder = TextEncoder;
+globalThis.TextDecoder = TextDecoder;
+globalThis.btoa = btoa;
+globalThis.atob = atob;
 """.trimIndent()
 
     private val HTMLPARSER_JS = """
@@ -1314,4 +1246,207 @@ function load(html) {
     return $;
 }
 """.trimIndent()
+    private fun registerJsoupBridge(
+        qjs: QuickJs,
+        jsoupElements: MutableMap<Int, org.jsoup.nodes.Element>
+    ) {
+        qjs.set("__dantotsuJsoup", JsoupBridge::class.java, QuickJsJsoupBridge(jsoupElements))
+    }
+
+    private class QuickJsJsoupBridge(
+        private val jsoupElements: MutableMap<Int, org.jsoup.nodes.Element>
+    ) : JsoupBridge {
+        private var elementCounter = 0
+
+        override fun parse(html: String): Int {
+            val doc = org.jsoup.Jsoup.parse(html)
+            val id = ++elementCounter
+            jsoupElements[id] = doc
+            return id
+        }
+
+        override fun select(nodeIdsJson: String, selector: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val resultIds = mutableListOf<Int>()
+            for (id in ids) {
+                val node = jsoupElements[id] ?: continue
+                try {
+                    val elements = node.select(selector)
+                    for (el in elements) {
+                        val newId = ++elementCounter
+                        jsoupElements[newId] = el
+                        resultIds.add(newId)
+                    }
+                } catch (e: Exception) {
+                    Logger.log("Jsoup select error for '$selector': ${e.message}")
+                }
+            }
+            return Json.encodeToString(resultIds)
+        }
+
+        override fun text(nodeIdsJson: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            return ids.mapNotNull { jsoupElements[it]?.text() }.joinToString("")
+        }
+
+        override fun attr(nodeIdsJson: String, attr: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            return jsoupElements[ids.firstOrNull()]?.attr(attr) ?: ""
+        }
+
+        override fun html(nodeIdsJson: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            return ids.mapNotNull { jsoupElements[it]?.html() }.joinToString("\n")
+        }
+
+        override fun outerHtml(nodeIdsJson: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            return ids.mapNotNull { jsoupElements[it]?.outerHtml() }.joinToString("\n")
+        }
+
+        override fun remove(nodeIdsJson: String) {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            ids.forEach { jsoupElements[it]?.remove() }
+        }
+
+        override fun removeAttr(nodeIdsJson: String, attr: String) {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            ids.forEach { jsoupElements[it]?.removeAttr(attr) }
+        }
+
+        override fun setAttr(nodeIdsJson: String, attr: String, value: String) {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            ids.forEach { jsoupElements[it]?.attr(attr, value) }
+        }
+
+        override fun addClass(nodeIdsJson: String, className: String) {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            ids.forEach { jsoupElements[it]?.addClass(className) }
+        }
+
+        override fun removeClass(nodeIdsJson: String, className: String) {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            ids.forEach { jsoupElements[it]?.removeClass(className) }
+        }
+
+        override fun next(nodeIdsJson: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val resultIds = mutableListOf<Int>()
+            for (id in ids) {
+                jsoupElements[id]?.nextElementSibling()?.let {
+                    val newId = ++elementCounter
+                    jsoupElements[newId] = it
+                    resultIds.add(newId)
+                }
+            }
+            return Json.encodeToString(resultIds)
+        }
+
+        override fun prev(nodeIdsJson: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val resultIds = mutableListOf<Int>()
+            for (id in ids) {
+                jsoupElements[id]?.previousElementSibling()?.let {
+                    val newId = ++elementCounter
+                    jsoupElements[newId] = it
+                    resultIds.add(newId)
+                }
+            }
+            return Json.encodeToString(resultIds)
+        }
+
+        override fun parent(nodeIdsJson: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val resultIds = mutableListOf<Int>()
+            for (id in ids) {
+                jsoupElements[id]?.parent()?.let {
+                    val newId = ++elementCounter
+                    jsoupElements[newId] = it
+                    resultIds.add(newId)
+                }
+            }
+            return Json.encodeToString(resultIds)
+        }
+
+        override fun parents(nodeIdsJson: String, selector: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val resultIds = mutableListOf<Int>()
+            for (id in ids) {
+                val node = jsoupElements[id] ?: continue
+                val pList = if (selector.isNotBlank()) node.parents().select(selector) else node.parents()
+                for (el in pList) {
+                    val newId = ++elementCounter
+                    jsoupElements[newId] = el
+                    resultIds.add(newId)
+                }
+            }
+            return Json.encodeToString(resultIds)
+        }
+
+        override fun closest(nodeIdsJson: String, selector: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val resultIds = mutableListOf<Int>()
+            for (id in ids) {
+                var curr = jsoupElements[id]
+                while (curr != null) {
+                    if (selector.isBlank() || curr.`is`(selector)) {
+                        val newId = ++elementCounter
+                        jsoupElements[newId] = curr
+                        resultIds.add(newId)
+                        break
+                    }
+                    curr = curr.parent()
+                }
+            }
+            return Json.encodeToString(resultIds)
+        }
+
+        override fun children(nodeIdsJson: String, selector: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val resultIds = mutableListOf<Int>()
+            for (id in ids) {
+                val node = jsoupElements[id] ?: continue
+                val ch = if (selector.isNotBlank()) node.children().select(selector) else node.children()
+                for (el in ch) {
+                    val newId = ++elementCounter
+                    jsoupElements[newId] = el
+                    resultIds.add(newId)
+                }
+            }
+            return Json.encodeToString(resultIds)
+        }
+
+        override fun siblings(nodeIdsJson: String, selector: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val resultIds = mutableListOf<Int>()
+            for (id in ids) {
+                val node = jsoupElements[id] ?: continue
+                val sibs = if (selector.isNotBlank()) node.siblingElements().select(selector) else node.siblingElements()
+                for (el in sibs) {
+                    val newId = ++elementCounter
+                    jsoupElements[newId] = el
+                    resultIds.add(newId)
+                }
+            }
+            return Json.encodeToString(resultIds)
+        }
+
+        override fun hasClass(nodeIdsJson: String, className: String): Boolean {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            return ids.any { jsoupElements[it]?.hasClass(className) == true }
+        }
+
+        override fun attrs(nodeIdsJson: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            val element = jsoupElements[ids.firstOrNull()] ?: return "{}"
+            val map = element.attributes().associate { it.key to it.value }
+            return Json.encodeToString(map)
+        }
+
+        override fun tagName(nodeIdsJson: String): String {
+            val ids = runCatching { Json.decodeFromString<List<Int>>(nodeIdsJson) }.getOrDefault(emptyList())
+            return jsoupElements[ids.firstOrNull()]?.tagName() ?: ""
+        }
+    }
+
 }

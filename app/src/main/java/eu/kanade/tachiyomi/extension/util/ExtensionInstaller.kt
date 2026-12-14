@@ -16,6 +16,7 @@ import ani.dantotsu.R
 import ani.dantotsu.media.AddonType
 import ani.dantotsu.media.MediaType
 import ani.dantotsu.media.Type
+import ani.dantotsu.settings.saving.PrivateExtensionInstall
 import ani.dantotsu.toast
 import ani.dantotsu.util.Logger
 import com.jakewharton.rxrelay.PublishRelay
@@ -182,58 +183,65 @@ class ExtensionInstaller(private val context: Context) {
      */
     fun installApk(type: Type, downloadId: Long, uri: Uri) {
         var installer = extensionInstaller.get()
-        if (installer == BasePreferences.ExtensionInstaller.PRIVATE) {
+        val installPrivately = installer == BasePreferences.ExtensionInstaller.PRIVATE ||
+            (type is MediaType && PrivateExtensionInstall.isEnabled(type))
+        if (installPrivately) {
             if (type is MediaType) {
-                // The install step is observed on the main thread, so it can be posted from here.
-                installScope.launch {
-                    try {
-                        val file = getDownloadFile(downloadId)
-                        if (file != null && ExtensionLoader.installPrivateExtensionFile(context, file, type)) {
-                            updateInstallStep(downloadId, InstallStep.Installed)
-                        } else {
-                            updateInstallStep(downloadId, InstallStep.Error)
-                        }
-                        file?.delete()
-                    } catch (e: Exception) {
-                        Logger.log("Failed to install private extension: $e")
-                        updateInstallStep(downloadId, InstallStep.Error)
-                    }
-                }
+                // Off the main thread (download completion is delivered there); the install step is
+                // observed on the main thread, so it can be posted from here.
+                installScope.launch { installPrivately(type, downloadId) }
                 return
-            } else {
-                installer = BasePreferences.ExtensionInstaller.PACKAGEINSTALLER
             }
+            installer = BasePreferences.ExtensionInstaller.PACKAGEINSTALLER
         }
 
-        when (installer) {
-            BasePreferences.ExtensionInstaller.LEGACY -> {
-                val intent = Intent(context, ExtensionInstallActivity::class.java)
-                    .setDataAndType(uri, APK_MIME)
-                    .putExtra(EXTRA_DOWNLOAD_ID, downloadId)
-                    .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                if (type is MediaType) {
-                    intent.putExtra(EXTRA_EXTENSION_TYPE, type)
-                } else if (type is AddonType) {
-                    intent.putExtra(EXTRA_ADDON_TYPE, type)
-                }
+        if (installer == BasePreferences.ExtensionInstaller.LEGACY) {
+            startLegacyInstall(type, downloadId, uri)
+        } else {
+            startInstallService(type, downloadId, uri, installer)
+        }
+    }
 
-                context.startActivity(intent)
-            }
+    /** Copies the downloaded APK into the app's private extension store instead of the system installer. */
+    private fun installPrivately(type: MediaType, downloadId: Long) {
+        try {
+            val file = getDownloadFile(downloadId)
+            val installed = file != null && ExtensionLoader.installPrivateExtensionFile(context, file, type)
+            updateInstallStep(downloadId, if (installed) InstallStep.Installed else InstallStep.Error)
+            file?.delete()
+        } catch (e: Exception) {
+            Logger.log("Failed to install private extension: $e")
+            updateInstallStep(downloadId, InstallStep.Error)
+        }
+    }
 
-            else -> {
-                val intent =
-                    ExtensionInstallService.getIntent(context, type, downloadId, uri, installer)
-                try {
-                    ContextCompat.startForegroundService(context, intent)
-                } catch (e: RuntimeException) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                        toast(context.getString(R.string.error_msg, context.getString(R.string.foreground_service_not_allowed)))
-                    } else {
-                        toast(context.getString(R.string.error_msg, e.message))
-                    }
-                    Logger.log(e)
-                }
-            }
+    private fun startLegacyInstall(type: Type, downloadId: Long, uri: Uri) {
+        val intent = Intent(context, ExtensionInstallActivity::class.java)
+            .setDataAndType(uri, APK_MIME)
+            .putExtra(EXTRA_DOWNLOAD_ID, downloadId)
+            .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        when (type) {
+            is MediaType -> intent.putExtra(EXTRA_EXTENSION_TYPE, type)
+            is AddonType -> intent.putExtra(EXTRA_ADDON_TYPE, type)
+        }
+        context.startActivity(intent)
+    }
+
+    private fun startInstallService(
+        type: Type,
+        downloadId: Long,
+        uri: Uri,
+        installer: BasePreferences.ExtensionInstaller,
+    ) {
+        val intent = ExtensionInstallService.getIntent(context, type, downloadId, uri, installer)
+        try {
+            ContextCompat.startForegroundService(context, intent)
+        } catch (e: RuntimeException) {
+            val notAllowed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            val reason = if (notAllowed) context.getString(R.string.foreground_service_not_allowed) else e.message
+            toast(context.getString(R.string.error_msg, reason))
+            Logger.log(e)
         }
     }
 
@@ -260,6 +268,8 @@ class ExtensionInstaller(private val context: Context) {
                 Intent(Intent.ACTION_UNINSTALL_PACKAGE, "package:$pkgName".toUri())
 
             context.startActivity(intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            // Drop a private copy installed in private mode, if there is one.
+            ExtensionLoader.uninstallPrivateExtension(context, pkgName)
         } else {
             ExtensionLoader.uninstallPrivateExtension(context, pkgName)
             ExtensionInstallReceiver.notifyRemoved(context, pkgName)

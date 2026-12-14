@@ -62,29 +62,13 @@ class LocalNovelSource(
         filters: FilterList,
     ): MangasPage {
         val baseDir = getBaseDirectory(context)
-            ?: return MangasPage(emptyList(), false)
-
-        val lastModifiedLimit = if (filters === LATEST_FILTERS) {
-            System.currentTimeMillis() - LATEST_THRESHOLD
-        } else {
-            0L
-        }
-
-        val localDir = baseDir.findFile("local") ?: baseDir
-        val localNovelDir = localDir.findFile("novel") ?: localDir
-
-        var novelDirs = localNovelDir.listFiles()
-            .filter { it.isDirectory && !it.name.orEmpty().startsWith('.') }
-            .distinctBy { it.name }
-            .filter {
-                if (lastModifiedLimit == 0L && query.isBlank()) {
-                    true
-                } else if (lastModifiedLimit == 0L) {
-                    it.name.orEmpty().contains(query, ignoreCase = true)
-                } else {
-                    it.lastModified() >= lastModifiedLimit
-                }
-            }
+        var novelDirs = tachiyomi.source.local.LocalSourceHelper.getFilteredDirectories(
+            baseDir,
+            "novel",
+            filters === LATEST_FILTERS,
+            LATEST_THRESHOLD,
+            query
+        ) ?: return MangasPage(emptyList(), false)
 
         filters.forEach { filter ->
             when (filter) {

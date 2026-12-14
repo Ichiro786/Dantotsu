@@ -13,7 +13,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import ani.dantotsu.R
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
-import ani.dantotsu.databinding.FragmentNovelExtensionsBinding
 import ani.dantotsu.parsers.novel.NovelExtension
 import ani.dantotsu.parsers.novel.NovelExtensionManager
 import ani.dantotsu.settings.paging.NovelExtensionAdapter
@@ -31,7 +30,7 @@ import uy.kohesive.injekt.api.get
 
 class NovelExtensionsFragment : Fragment(),
     SearchQueryHandler, OnNovelInstallClickListener {
-    private var _binding: FragmentNovelExtensionsBinding? = null
+    private var _binding: ExtensionListView? = null
     private val binding get() = _binding!!
 
     private val viewModel: NovelExtensionsViewModel by viewModels {
@@ -49,12 +48,12 @@ class NovelExtensionsFragment : Fragment(),
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        _binding = FragmentNovelExtensionsBinding.inflate(inflater, container, false)
+        _binding = ExtensionListView(requireContext())
 
-        binding.allNovelExtensionsRecyclerView.isNestedScrollingEnabled = false
-        binding.allNovelExtensionsRecyclerView.adapter = adapter
-        binding.allNovelExtensionsRecyclerView.layoutManager = SafeLinearLayoutManager(context)
-        (binding.allNovelExtensionsRecyclerView.layoutManager as LinearLayoutManager).isItemPrefetchEnabled =
+        binding.recycler.isNestedScrollingEnabled = false
+        binding.recycler.adapter = adapter
+        binding.recycler.layoutManager = SafeLinearLayoutManager(context)
+        (binding.recycler.layoutManager as LinearLayoutManager).isItemPrefetchEnabled =
             true
 
         viewLifecycleOwner.lifecycleScope.launch {
@@ -76,10 +75,7 @@ class NovelExtensionsFragment : Fragment(),
     }
 
     override fun notifyDataChanged() {
-        lifecycleScope.launch {
-            novelExtensionManager.danNovelManager.refreshInstalledExtensions()
-            viewModel.invalidatePager()
-        }
+        viewModel.invalidatePager()
     }
 
     override fun onInstallClick(pkg: NovelExtension.Available) {
@@ -87,6 +83,23 @@ class NovelExtensionsFragment : Fragment(),
             val context = requireContext()
             val notificationManager =
                 context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+            if (pkg.pkgName.startsWith("tsundoku-")) {
+                val ext = novelExtensionManager.tsundokuManager.availableFlow.value
+                    .find { it.pkgName == pkg.pkgName.removePrefix("tsundoku-") }
+                if (ext != null) {
+                    lifecycleScope.launch {
+                        val success = novelExtensionManager.tsundokuManager.install(ext)
+                        if (success) {
+                            viewModel.invalidatePager()
+                            snackString("Extension installed")
+                        } else {
+                            snackString("Installation failed")
+                        }
+                    }
+                }
+                return
+            }
 
             if (pkg.pkgName.startsWith("lnreader-")) {
                 val pluginId = pkg.pkgName.removePrefix("lnreader-")
@@ -105,51 +118,6 @@ class NovelExtensionsFragment : Fragment(),
                 }
                 return
             }
-
-            novelExtensionManager.installExtension(pkg)
-                .observeOn(AndroidSchedulers.mainThread())
-                .subscribe(
-                    { installStep ->
-                        val builder = NotificationCompat.Builder(
-                            context,
-                            Notifications.CHANNEL_DOWNLOADER_PROGRESS
-                        )
-                            .setSmallIcon(R.drawable.ic_round_sync_24)
-                            .setContentTitle("Installing extension")
-                            .setContentText("Step: $installStep")
-                            .setPriority(NotificationCompat.PRIORITY_LOW)
-                        notificationManager.notify(1, builder.build())
-                    },
-                    { error ->
-                        Injekt.get<CrashlyticsInterface>().logException(error)
-                        val builder = NotificationCompat.Builder(
-                            context,
-                            Notifications.CHANNEL_DOWNLOADER_ERROR
-                        )
-                            .setSmallIcon(R.drawable.ic_round_info_24)
-                            .setContentTitle("Installation failed: ${error.message}")
-                            .setContentText("Error: ${error.message}")
-                            .setPriority(NotificationCompat.PRIORITY_HIGH)
-                        notificationManager.notify(1, builder.build())
-                        snackString("Installation failed: ${error.message}")
-                    },
-                    {
-                        val builder = NotificationCompat.Builder(
-                            context,
-                            Notifications.CHANNEL_DOWNLOADER_PROGRESS
-                        )
-                            .setSmallIcon(R.drawable.ic_download_24)
-                            .setContentTitle("Installation complete")
-                            .setContentText("The extension has been successfully installed.")
-                            .setPriority(NotificationCompat.PRIORITY_LOW)
-                        notificationManager.notify(1, builder.build())
-                        lifecycleScope.launch {
-                            novelExtensionManager.danNovelManager.refreshInstalledExtensions()
-                            viewModel.invalidatePager()
-                        }
-                        snackString("Extension installed")
-                    }
-                )
         }
     }
 

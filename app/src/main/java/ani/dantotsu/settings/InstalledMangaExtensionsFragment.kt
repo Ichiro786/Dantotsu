@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import ani.dantotsu.ui.components.ComposeItemHolder
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
@@ -24,7 +25,6 @@ import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import ani.dantotsu.R
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
-import ani.dantotsu.databinding.FragmentExtensionsBinding
 import ani.dantotsu.others.LanguageMapper
 import ani.dantotsu.others.LanguageMapper.Companion.getLanguageName
 import ani.dantotsu.parsers.MangaSources
@@ -46,8 +46,8 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.util.Locale
 
-class InstalledMangaExtensionsFragment : Fragment(), SearchQueryHandler {
-    private var _binding: FragmentExtensionsBinding? = null
+class InstalledMangaExtensionsFragment : BaseInstalledExtensionsFragment(), SearchQueryHandler {
+    private var _binding: ExtensionListView? = null
     private val binding get() = _binding!!
     private lateinit var extensionsRecyclerView: RecyclerView
     private val skipIcons: Boolean = PrefManager.getVal(PrefName.SkipExtensionIcons)
@@ -55,12 +55,11 @@ class InstalledMangaExtensionsFragment : Fragment(), SearchQueryHandler {
     private val extensionsAdapter = MangaExtensionsAdapter(
         { pkg ->
             val name = pkg.name
-            val changeUIVisibility: (Boolean) -> Unit = { show -> setPrefsUiVisible(show, name) }
-            var itemSelected = false
             val allSettings = pkg.sources.filterIsInstance<ConfigurableSource>()
             if (allSettings.isNotEmpty()) {
                 val openPrefFragment: (ConfigurableSource) -> Unit = { source ->
-                    changeUIVisibility(false)
+                    changeExtensionsUIVisibility(false, name)
+                    // closing is reported through REQUEST_KEY_CLOSED (survives rotation / process death)
                     val fragment = MangaSourcePreferencesFragment.newInstance(source.id)
                     parentFragmentManager.beginTransaction()
                         .setCustomAnimations(R.anim.slide_up, R.anim.slide_down)
@@ -68,29 +67,15 @@ class InstalledMangaExtensionsFragment : Fragment(), SearchQueryHandler {
                         .addToBackStack(null)
                         .commit()
                 }
-
-                if (allSettings.size > 1) {
-                    val names = allSettings.map { getLanguageName(it.lang) }.toTypedArray()
-                    var selectedIndex = 0
-                    requireContext().customAlertDialog().apply {
-                        setTitle("Select a Source")
-                        singleChoiceItems(names, selectedIndex) { which ->
-                            itemSelected = true
-                            openPrefFragment(allSettings[which])
-                        }
-                        onDismiss {
-                            if (!itemSelected) {
-                                changeUIVisibility(true)
-                            }
-                        }
-                        show()
-                    }
-                } else {
-                    openPrefFragment(allSettings[0])
-                }
+                showConfigurableSourceSelection(
+                    requireContext(),
+                    allSettings,
+                    { getLanguageName(it.lang) },
+                    openPrefFragment,
+                    { changeExtensionsUIVisibility(true) }
+                )
             } else {
-                Toast.makeText(requireContext(), "Source is not configurable", Toast.LENGTH_SHORT)
-                    .show()
+                Toast.makeText(requireContext(), "Source is not configurable", Toast.LENGTH_SHORT).show()
             }
         },
         { pkg: MangaExtension.Installed ->
@@ -100,80 +85,21 @@ class InstalledMangaExtensionsFragment : Fragment(), SearchQueryHandler {
             }
         }, { pkg ->
             if (isAdded) {
-                val context = requireContext()
-                val notificationManager =
-                    context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
                 if (pkg.hasUpdate) {
-                    mangaExtensionManager.updateExtension(pkg)
-                        .observeOn(AndroidSchedulers.mainThread())
-                        .subscribe(
-                            { installStep ->
-                                val builder = NotificationCompat.Builder(
-                                    context,
-                                    Notifications.CHANNEL_DOWNLOADER_PROGRESS
-                                )
-                                    .setSmallIcon(R.drawable.ic_round_sync_24)
-                                    .setContentTitle("Updating extension")
-                                    .setContentText("Step: $installStep")
-                                    .setPriority(NotificationCompat.PRIORITY_LOW)
-                                notificationManager.notify(1, builder.build())
-                            },
-                            { error ->
-                                Injekt.get<CrashlyticsInterface>().logException(error)
-                                Logger.log(error)
-                                val builder = NotificationCompat.Builder(
-                                    context,
-                                    Notifications.CHANNEL_DOWNLOADER_ERROR
-                                )
-                                    .setSmallIcon(R.drawable.ic_round_info_24)
-                                    .setContentTitle("Update failed: ${error.message}")
-                                    .setContentText("Error: ${error.message}")
-                                    .setPriority(NotificationCompat.PRIORITY_HIGH)
-                                notificationManager.notify(1, builder.build())
-                                snackString("Update failed: ${error.message}")
-                            },
-                            {
-                                val builder = NotificationCompat.Builder(
-                                    context,
-                                    Notifications.CHANNEL_DOWNLOADER_PROGRESS
-                                )
-                                    .setSmallIcon(R.drawable.ic_circle_check)
-                                    .setContentTitle("Update complete")
-                                    .setContentText("The extension has been successfully updated.")
-                                    .setPriority(NotificationCompat.PRIORITY_LOW)
-                                notificationManager.notify(1, builder.build())
-                                snackString("Extension updated")
-                            }
-                        )
+                    update(pkg.pkgName) { mangaExtensionManager.updateExtension(pkg) }
                 } else {
                     snackString("No update available")
                 }
-
             }
-        }, skipIcons
+        }, skipIcons, updating
     )
-
-    /** Shows/hides the extension list around the source settings container. */
-    private fun setPrefsUiVisible(show: Boolean, title: String?) {
-        val activity = activity as? ExtensionsActivity
-        if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-            activity.findViewById<ViewPager2>(R.id.viewPager).isVisible = show
-            activity.findViewById<TabLayout>(R.id.tabLayout).isVisible = show
-            activity.findViewById<TextInputLayout>(R.id.searchView).isVisible = show
-            activity.findViewById<ImageView>(R.id.languageselect).isVisible = show
-            activity.findViewById<TextView>(R.id.extensions).text =
-                if (show) activity.getString(R.string.extensions) else (title ?: activity.getString(R.string.extensions))
-            activity.findViewById<FrameLayout>(R.id.fragmentExtensionsContainer).isGone = show
-        }
-    }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         // Source settings report their real close here (survives rotation / process death).
         parentFragmentManager.setFragmentResultListener(
             MangaSourcePreferencesFragment.REQUEST_KEY_CLOSED, viewLifecycleOwner
-        ) { _, _ -> setPrefsUiVisible(true, null) }
+        ) { _, _ -> changeExtensionsUIVisibility(true) }
     }
 
     override fun onCreateView(
@@ -181,56 +107,28 @@ class InstalledMangaExtensionsFragment : Fragment(), SearchQueryHandler {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        _binding = FragmentExtensionsBinding.inflate(inflater, container, false)
+        _binding = ExtensionListView(requireContext())
 
-        extensionsRecyclerView = binding.allExtensionsRecyclerView
-        extensionsRecyclerView.layoutManager = SafeLinearLayoutManager(requireContext())
-        extensionsRecyclerView.adapter = extensionsAdapter
-
-        val itemTouchHelperCallback = object : ItemTouchHelper.SimpleCallback(
-            ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0
-        ) {
-            override fun onMove(
-                recyclerView: RecyclerView,
-                viewHolder: RecyclerView.ViewHolder,
-                target: RecyclerView.ViewHolder
-            ): Boolean {
-                val fromPosition = viewHolder.absoluteAdapterPosition
-                val toPosition = target.absoluteAdapterPosition
-                val newList = extensionsAdapter.currentList.toMutableList().apply {
-                    add(toPosition, removeAt(fromPosition))
-                }
-                extensionsAdapter.submitList(newList)
-                return true
-            }
-
-            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
-
-            override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
-                super.onSelectedChanged(viewHolder, actionState)
-                if (actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
-                    viewHolder?.itemView?.elevation = 8f
-                    viewHolder?.itemView?.translationZ = 8f
-                }
-            }
-
-            override fun clearView(
-                recyclerView: RecyclerView,
-                viewHolder: RecyclerView.ViewHolder
-            ) {
-                super.clearView(recyclerView, viewHolder)
-                extensionsAdapter.updatePref()
-                viewHolder.itemView.elevation = 0f
-                viewHolder.itemView.translationZ = 0f
-            }
+        extensionsRecyclerView = binding.recycler
+        setupExtensionsRecyclerView(extensionsRecyclerView, extensionsAdapter) {
+            extensionsAdapter.updatePref()
         }
-        ItemTouchHelper(itemTouchHelperCallback).attachToRecyclerView(extensionsRecyclerView)
+        observeFailedExtensions(
+            binding,
+            mangaExtensionManager.failedExtensionsFlow
+        ) { pkgName ->
+            mangaExtensionManager.uninstallExtension(pkgName)
+        }
 
 
         // view lifecycle: a Fragment-scoped collector piled up (and leaked) on every view recreation
         viewLifecycleOwner.lifecycleScope.launch {
             mangaExtensionManager.installedExtensionsFlow.collect { extensions ->
                 extensionsAdapter.updateData(sortToMangaSourcesList(extensions))
+                binding.setUpdateAll(extensions.count { it.hasUpdate }) {
+                    mangaExtensionManager.installedExtensionsFlow.value.filter { it.hasUpdate }
+                        .forEach { update(it.pkgName) { mangaExtensionManager.updateExtension(it) } }
+                }
             }
         }
         return binding.root
@@ -262,8 +160,9 @@ class InstalledMangaExtensionsFragment : Fragment(), SearchQueryHandler {
         private val onSettingsClicked: (MangaExtension.Installed) -> Unit,
         private val onUninstallClicked: (MangaExtension.Installed) -> Unit,
         private val onUpdateClicked: (MangaExtension.Installed) -> Unit,
-        val skipIcons: Boolean
-    ) : ListAdapter<MangaExtension.Installed, MangaExtensionsAdapter.ViewHolder>(
+        val skipIcons: Boolean,
+        private val updating: List<String>,
+    ) : ListAdapter<MangaExtension.Installed, ComposeItemHolder>(
         DIFF_CALLBACK_INSTALLED
     ) {
 
@@ -278,43 +177,25 @@ class InstalledMangaExtensionsFragment : Fragment(), SearchQueryHandler {
             MangaSources.performReorderMangaSources()
         }
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
-            val view = LayoutInflater.from(parent.context)
-                .inflate(R.layout.item_extension, parent, false)
-            return ViewHolder(view)
-        }
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ComposeItemHolder =
+            ComposeItemHolder.create(parent)
 
-        override fun onBindViewHolder(holder: ViewHolder, position: Int) {
+        override fun onBindViewHolder(holder: ComposeItemHolder, position: Int) {
             val extension = getItem(position)
-            val nsfw = if (extension.isNsfw) "(18+)" else ""
+            val nsfw = extension.contentWarning.badgeLabel()
             val lang = getLanguageName(extension.lang)
-            holder.extensionNameTextView.text = extension.name
-            val libStr = if (extension.libVersion == extension.libVersion.toLong().toDouble()) "${extension.libVersion.toLong()}" else "${extension.libVersion}"
-            val displayVersion = if (extension.versionName.startsWith(libStr) || extension.versionName.startsWith("1.")) {
-                extension.versionName
-            } else {
-                "$libStr.${extension.versionName}"
-            }
+            val displayVersion = mangaExtensionDisplayVersion(extension.libVersion, extension.versionName)
             val repo = extension.repoName ?: extension.repository?.let { ani.dantotsu.parsers.ExtensionRepoMetaHelper.getRepoBadgeName(it) } ?: ani.dantotsu.parsers.ExtensionRepoMetaHelper.getInstalledRepo(extension.pkgName)?.let { ani.dantotsu.parsers.ExtensionRepoMetaHelper.getRepoBadgeName(it) }
             val repoBadge = if (!repo.isNullOrBlank()) "@$repo" else ""
             val versionText = listOf(lang, displayVersion, nsfw, repoBadge).filter { it.isNotBlank() }.joinToString(" ")
-            holder.extensionVersionTextView.text = versionText
-            if (!skipIcons) {
-                holder.extensionIconImageView.setImageDrawable(extension.icon)
-            }
-            if (extension.hasUpdate) {
-                holder.updateView.isVisible = true
-            } else {
-                holder.updateView.isVisible = false
-            }
-            holder.deleteView.setOnClickListener {
-                onUninstallClicked(extension)
-            }
-            holder.updateView.setOnClickListener {
-                onUpdateClicked(extension)
-            }
-            holder.settingsImageView.setOnClickListener {
-                onSettingsClicked(extension)
+            holder.show {
+                InstalledExtensionRow(
+                    name = extension.name, version = versionText, iconUrl = null, iconDrawable = extension.icon,
+                    showIcon = !skipIcons, hasUpdate = extension.hasUpdate,
+                    updating = extension.pkgName in updating,
+                    onUpdate = { onUpdateClicked(extension) }, onDelete = { onUninstallClicked(extension) },
+                    onSettings = { onSettingsClicked(extension) },
+                )
             }
         }
 
@@ -327,16 +208,6 @@ class InstalledMangaExtensionsFragment : Fragment(), SearchQueryHandler {
             }
             if (filteredList != currentList)
                 submitList(filteredList)
-        }
-
-        inner class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-            val extensionNameTextView: TextView = view.findViewById(R.id.extensionNameTextView)
-            val extensionVersionTextView: TextView =
-                view.findViewById(R.id.extensionVersionTextView)
-            val settingsImageView: ImageView = view.findViewById(R.id.settingsImageView)
-            val extensionIconImageView: ImageView = view.findViewById(R.id.extensionIconImageView)
-            val deleteView: ImageView = view.findViewById(R.id.deleteTextView)
-            val updateView: ImageView = view.findViewById(R.id.updateTextView)
         }
 
         companion object {

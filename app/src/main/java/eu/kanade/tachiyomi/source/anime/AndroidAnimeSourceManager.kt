@@ -65,7 +65,6 @@ class AndroidAnimeSourceManager(
         extensions.forEach { extension ->
             extension.sources.forEach {
                 map[it.id] = it
-                registerStubSource(it.toSourceData())
             }
         }
         sourcesMapFlow.value = map
@@ -98,10 +97,6 @@ class AndroidAnimeSourceManager(
     override fun getStubSources(): List<StubAnimeSource> {
         val onlineSourceIds = getOnlineSources().map { it.id }
         return stubSourcesMap.values.filterNot { it.id in onlineSourceIds }
-    }
-
-    private fun registerStubSource(sourceData: AnimeSourceData) {
-
     }
 
     private fun createStubSource(id: Long): StubAnimeSource {

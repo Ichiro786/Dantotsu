@@ -17,7 +17,6 @@ import androidx.recyclerview.widget.RecyclerView
 import ani.dantotsu.FileUrl
 import ani.dantotsu.GesturesListener
 import ani.dantotsu.R
-import ani.dantotsu.databinding.ItemChapterTransitionBinding
 import ani.dantotsu.media.manga.MangaCache
 import ani.dantotsu.media.manga.MangaChapter
 import ani.dantotsu.media.manga.MangaImageFetcher
@@ -142,8 +141,11 @@ abstract class BaseImageAdapter(
     }
 
     inner class TransitionViewHolder(
-        val binding: ItemChapterTransitionBinding
-    ) : RecyclerView.ViewHolder(binding.root) {
+        private val view: androidx.compose.ui.platform.ComposeView,
+        private val ui: TransitionUi,
+    ) : RecyclerView.ViewHolder(view) {
+        private val ctx get() = itemView.context
+
         fun bind(transition: ReaderItem.Transition) {
             if (settings.layout != CurrentReaderSettings.Layouts.PAGED) {
                 if (settings.direction == CurrentReaderSettings.Directions.LEFT_TO_RIGHT ||
@@ -164,72 +166,62 @@ abstract class BaseImageAdapter(
             val toChap = transition.toChapter
 
             if (transition.isPrevious) {
-                binding.transitionFinishedHeader.text = itemView.context.getString(R.string.transition_previous)
-                if (toChap != null) {
-                    binding.transitionFinishedTitle.text = activity.getChapterDisplayTitle(toChap)
-                } else {
-                    binding.transitionFinishedTitle.text = itemView.context.getString(R.string.transition_no_previous)
-                }
+                bindPreviousTransition(transition, fromChap, toChap)
+            } else {
+                bindNextTransition(transition, fromChap, toChap)
+            }
+        }
 
-                binding.transitionNextHeader.visibility = View.VISIBLE
-                binding.transitionNextHeader.text = itemView.context.getString(R.string.transition_current)
-                binding.transitionNextTitle.visibility = View.VISIBLE
-                binding.transitionNextTitle.text = activity.getChapterDisplayTitle(fromChap)
+        private fun bindPreviousTransition(
+            transition: ReaderItem.Transition,
+            fromChap: MangaChapter,
+            toChap: MangaChapter?
+        ) {
+            ui.finishedHeader = ctx.getString(R.string.transition_previous)
+            ui.finishedTitle = if (toChap != null) {
+                activity.getChapterDisplayTitle(toChap)
+            } else {
+                ctx.getString(R.string.transition_no_previous)
+            }
+            ui.showNext = true
+            ui.nextHeader = ctx.getString(R.string.transition_current)
+            ui.nextTitle = activity.getChapterDisplayTitle(fromChap)
+            ui.loadingText = if (transition.isLoading) ctx.getString(R.string.transition_loading_previous) else null
 
-                if (transition.isLoading) {
-                    binding.transitionLoadingContainer.visibility = View.VISIBLE
-                    binding.transitionLoadingText.text = itemView.context.getString(R.string.transition_loading_previous)
-                } else {
-                    binding.transitionLoadingContainer.visibility = View.GONE
-                }
+            if (settings.layout == CurrentReaderSettings.Layouts.PAGED && toChap != null) {
+                ui.buttonText = ctx.getString(R.string.transition_read_previous)
+                ui.buttonIcon = R.drawable.ic_round_arrow_back_ios_new_24
+                ui.buttonIconAtEnd = false
+                ui.onButton = { activity.loadPreviousChapter() }
+            } else {
+                ui.buttonText = null
+            }
+        }
 
-                if (settings.layout == CurrentReaderSettings.Layouts.PAGED && toChap != null) {
-                    binding.transitionNextButton.visibility = View.VISIBLE
-                    binding.transitionNextButton.text = itemView.context.getString(R.string.transition_read_previous)
-                    binding.transitionNextButton.setIconResource(R.drawable.ic_round_arrow_back_ios_new_24)
-                    binding.transitionNextButton.iconGravity = com.google.android.material.button.MaterialButton.ICON_GRAVITY_START
-                    binding.transitionNextButton.setOnClickListener {
-                        activity.loadPreviousChapter()
-                    }
+        private fun bindNextTransition(
+            transition: ReaderItem.Transition,
+            fromChap: MangaChapter,
+            toChap: MangaChapter?
+        ) {
+            ui.finishedHeader = ctx.getString(R.string.transition_finished)
+            ui.finishedTitle = activity.getChapterDisplayTitle(fromChap)
+            ui.nextHeader = ctx.getString(R.string.transition_next)
+            ui.showNext = true
+            if (toChap != null) {
+                ui.nextTitle = activity.getChapterDisplayTitle(toChap)
+                ui.loadingText = if (transition.isLoading) ctx.getString(R.string.transition_loading_next) else null
+                if (settings.layout == CurrentReaderSettings.Layouts.PAGED) {
+                    ui.buttonText = ctx.getString(R.string.transition_read_next)
+                    ui.buttonIcon = R.drawable.ic_round_arrow_forward_ios_24
+                    ui.buttonIconAtEnd = true
+                    ui.onButton = { activity.loadNextChapter() }
                 } else {
-                    binding.transitionNextButton.visibility = View.GONE
+                    ui.buttonText = null
                 }
             } else {
-                val finishedTitle = activity.getChapterDisplayTitle(fromChap)
-                binding.transitionFinishedHeader.text = itemView.context.getString(R.string.transition_finished)
-                binding.transitionFinishedTitle.text = finishedTitle
-
-                binding.transitionNextHeader.text = itemView.context.getString(R.string.transition_next)
-                if (toChap != null) {
-                    val nextTitle = activity.getChapterDisplayTitle(toChap)
-                    binding.transitionNextHeader.visibility = View.VISIBLE
-                    binding.transitionNextTitle.visibility = View.VISIBLE
-                    binding.transitionNextTitle.text = nextTitle
-
-                    if (transition.isLoading) {
-                        binding.transitionLoadingContainer.visibility = View.VISIBLE
-                    } else {
-                        binding.transitionLoadingContainer.visibility = View.GONE
-                    }
-
-                    if (settings.layout == CurrentReaderSettings.Layouts.PAGED) {
-                        binding.transitionNextButton.visibility = View.VISIBLE
-                        binding.transitionNextButton.text = itemView.context.getString(R.string.transition_read_next)
-                        binding.transitionNextButton.setIconResource(R.drawable.ic_round_arrow_forward_ios_24)
-                        binding.transitionNextButton.iconGravity = com.google.android.material.button.MaterialButton.ICON_GRAVITY_END
-                        binding.transitionNextButton.setOnClickListener {
-                            activity.loadNextChapter()
-                        }
-                    } else {
-                        binding.transitionNextButton.visibility = View.GONE
-                    }
-                } else {
-                    binding.transitionNextHeader.visibility = View.VISIBLE
-                    binding.transitionNextTitle.visibility = View.VISIBLE
-                    binding.transitionNextTitle.text = itemView.context.getString(R.string.transition_no_next)
-                    binding.transitionLoadingContainer.visibility = View.GONE
-                    binding.transitionNextButton.visibility = View.GONE
-                }
+                ui.nextTitle = ctx.getString(R.string.transition_no_next)
+                ui.loadingText = null
+                ui.buttonText = null
             }
         }
     }
@@ -280,6 +272,21 @@ abstract class BaseImageAdapter(
                     )
                 }
             }
+            view.setOnTouchListener(null)
+            view.setOnLongClickListener(null)
+            view.isClickable = false
+            view.isLongClickable = false
+            view.findViewById<View>(R.id.imgProgCover)?.apply {
+                setOnTouchListener(null)
+                setOnLongClickListener(null)
+                isClickable = false
+                isLongClickable = false
+            }
+            view.findViewById<View>(R.id.imgProgImageNoGestures)?.apply {
+                setOnLongClickListener(null)
+                isClickable = false
+                isLongClickable = false
+            }
             // A page that was already laid out keeps its size on re-bind (recycling, scrolling
             // back, notifyItemChanged): collapsing it to the 480dp placeholder and growing it again
             // made continuous mode jump.
@@ -298,27 +305,34 @@ abstract class BaseImageAdapter(
                 override fun onSingleClick(event: MotionEvent) =
                     activity.handleController(event = event)
             })
-            view.findViewById<View>(R.id.imgProgCover).apply {
+            val onLongClick = View.OnLongClickListener {
+                val pos = holder.bindingAdapterPosition
+                val targetItem = items.getOrNull(pos) ?: return@OnLongClickListener false
+                val (pagePos, img1, img2) = when (targetItem) {
+                    is ReaderItem.Page -> Triple(targetItem.pageNumber - 1, targetItem.image, null)
+                    is ReaderItem.DualPage -> Triple(targetItem.pageNumber - 1, targetItem.first, targetItem.second)
+                    else -> return@OnLongClickListener false
+                }
+                activity.onImageLongClicked(pagePos.coerceAtLeast(0), img1, img2) { dialog ->
+                    activity.lifecycleScope.launch {
+                        loadImage(pos, view)
+                    }
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    dialog.dismiss()
+                }
+            }
+            view.setOnTouchListener { _, event ->
+                detector.onTouchEvent(event)
+                false
+            }
+            view.setOnLongClickListener(null)
+            view.isLongClickable = false
+            view.findViewById<View>(R.id.imgProgCover)?.apply {
                 setOnTouchListener { _, event ->
                     detector.onTouchEvent(event)
                     false
                 }
-                setOnLongClickListener {
-                    val pos = holder.bindingAdapterPosition
-                    val targetItem = items.getOrNull(pos)
-                    val image = when (targetItem) {
-                        is ReaderItem.Page -> targetItem.image
-                        is ReaderItem.DualPage -> targetItem.first
-                        else -> null
-                    } ?: return@setOnLongClickListener false
-                    activity.onImageLongClicked(pos, image, null) { dialog ->
-                        activity.lifecycleScope.launch {
-                            loadImage(pos, view)
-                        }
-                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                        dialog.dismiss()
-                    }
-                }
+                setOnLongClickListener(onLongClick)
             }
         }
         loadJobs.remove(holder)?.cancel()
@@ -380,77 +394,7 @@ abstract class BaseImageAdapter(
                 }
 
                 withContext(Dispatchers.IO) {
-                    val localFile = File(link.url)
-                    val baseBitmap = when {
-                        localFile.exists() -> {
-                            val glideBitmap = try {
-                                Glide.with(this@loadBitmap)
-                                    .asBitmap()
-                                    .load(localFile.absoluteFile)
-                                    .diskCacheStrategy(DiskCacheStrategy.NONE)
-                                    .submit()
-                                    .get()
-                            } catch (_: Exception) { null }
-                            glideBitmap ?: try {
-                                localFile.inputStream().use { decodeWithLibvips(it) }
-                            } catch (_: Exception) { null }
-                        }
-                        link.url.startsWith("content://") -> {
-                            val glideBitmap = try {
-                                Glide.with(this@loadBitmap)
-                                    .asBitmap()
-                                    .load(Uri.parse(link.url))
-                                    .diskCacheStrategy(DiskCacheStrategy.NONE)
-                                    .submit()
-                                    .get()
-                            } catch (_: Exception) { null }
-                            glideBitmap ?: try {
-                                contentResolver.openInputStream(Uri.parse(link.url))?.use { decodeWithLibvips(it) }
-                            } catch (_: Exception) { null }
-                        }
-                        MangaImageFetcher.isDataUri(link.url) -> {
-                            MangaImageFetcher.decodeDataUri(link.url)?.let { MangaImageFetcher.decodeBitmap(it) }
-                        }
-                        else -> {
-                            // The page's own source first (headers, cookies and interceptors of
-                            // the extension), then the URL-keyed cache entry.
-                            val imageData = MangaImageFetcher.imageDataFor(image, link.url)
-                            val cachedBitmap = imageData?.fetchAndProcessImage(
-                                imageData.page,
-                                imageData.source
-                            )
-                            val headers = MangaImageFetcher.validHeaders(link.headers)
-                            // A page with a source never falls back to a plain request: that skipped
-                            // the source's headers, rate limit and descramble interceptors.
-                            cachedBitmap ?: if (imageData != null || !link.url.startsWith("http")) null else run {
-                                val glideBitmap = try {
-                                    Glide.with(this@loadBitmap)
-                                        .asBitmap()
-                                        .load(GlideUrl(link.url) { headers })
-                                        .diskCacheStrategy(DiskCacheStrategy.DATA)
-                                        .submit()
-                                        .get()
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                glideBitmap ?: run {
-                                    // Fallback to native libvips over network for unsupported/exotic formats (e.g. JXL / AVIF / HEIF)
-                                    try {
-                                        val okHttpClient = uy.kohesive.injekt.Injekt.get<OkHttpClient>()
-                                        val requestBuilder = Request.Builder().url(link.url)
-                                        headers.forEach { (k, v) -> requestBuilder.header(k, v) }
-                                        okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
-                                            if (response.isSuccessful) {
-                                                response.body.byteStream().use { decodeWithLibvips(it) }
-                                            } else null
-                                        }
-                                    } catch (_: Exception) {
-                                        null
-                                    }
-                                }
-                            }
-                        }
-                    } ?: return@withContext null
+                    val baseBitmap = this@loadBitmap.decodeSourceBitmap(link, image) ?: return@withContext null
 
                     val result = if (transforms.isEmpty()) {
                         baseBitmap
@@ -530,15 +474,32 @@ abstract class BaseImageAdapter(
         ): Bitmap {
             if (dstWidth <= 0 || dstHeight <= 0) return src
             if (src.width == dstWidth && src.height == dstHeight) return src
-            return when (quality) {
-                CurrentReaderSettings.ImageQuality.FAST ->
-                    Bitmap.createScaledBitmap(src, dstWidth, dstHeight, true)
+            return try {
+                when (quality) {
+                    CurrentReaderSettings.ImageQuality.FAST ->
+                        Bitmap.createScaledBitmap(src, dstWidth, dstHeight, true)
 
-                CurrentReaderSettings.ImageQuality.BALANCED ->
+                    CurrentReaderSettings.ImageQuality.BALANCED ->
+                        scaleBoxFilter(src, dstWidth, dstHeight)
+
+                    CurrentReaderSettings.ImageQuality.LANCZOS -> {
+                        if (src.width * src.height > 6_000_000L || dstWidth * dstHeight > 6_000_000L) {
+                            scaleBoxFilter(src, dstWidth, dstHeight)
+                        } else {
+                            scaleLanczos3(src, dstWidth, dstHeight)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                try {
                     scaleBoxFilter(src, dstWidth, dstHeight)
-
-                CurrentReaderSettings.ImageQuality.LANCZOS ->
-                    scaleLanczos3(src, dstWidth, dstHeight)
+                } catch (_: Throwable) {
+                    try {
+                        Bitmap.createScaledBitmap(src, dstWidth, dstHeight, true)
+                    } catch (_: Throwable) {
+                        src
+                    }
+                }
             }
         }
 
@@ -570,7 +531,7 @@ abstract class BaseImageAdapter(
             if (ax < 1e-9) return 1.0
             if (ax >= LANCZOS_A) return 0.0
             val pix = ax * PI
-            return (sin(pix) * sin(pix / LANCZOS_A)) / (pix * pix / LANCZOS_A)
+            return sin(pix) * sin(pix / LANCZOS_A) / (pix * pix / LANCZOS_A)
         }
 
         private fun scaleLanczos3(src: Bitmap, dstW: Int, dstH: Int): Bitmap {
@@ -598,64 +559,167 @@ abstract class BaseImageAdapter(
             val scaleX = srcW.toDouble() / dstW
             val scaleY = srcH.toDouble() / dstH
 
-            // Horizontal pass into intermediate 1D float buffer (RGBA)
-            val intermediate = FloatArray(dstW * srcH * 4)
+            // Precalculate horizontal filter weights once for each destination X coordinate
+            val hStarts = IntArray(dstW)
+            val hWeights = Array(dstW) { FloatArray(0) }
             for (x in 0 until dstW) {
                 val srcXf = (x + 0.5) * scaleX - 0.5
                 val start = (floor(srcXf).toInt() - LANCZOS_A + 1).coerceAtLeast(0)
-                val end   = (floor(srcXf).toInt() + LANCZOS_A).coerceAtMost(srcW - 1)
-                val weights = DoubleArray(end - start + 1) { lanczosKernel(srcXf - (start + it)) }
+                val end = (floor(srcXf).toInt() + LANCZOS_A).coerceAtMost(srcW - 1)
+                val count = end - start + 1
+                val weights = DoubleArray(count) { lanczosKernel(srcXf - (start + it)) }
                 val weightSum = weights.sum().coerceAtLeast(1e-9)
-                val xOffset = x * srcH * 4
-                for (y in 0 until srcH) {
-                    var r = 0.0; var g = 0.0; var b = 0.0; var a = 0.0
-                    for ((i, sx) in (start..end).withIndex()) {
-                        val px = srcPixels[y * srcW + sx]
-                        val w = weights[i]
-                        a += Color.alpha(px) * w
-                        r += Color.red(px) * w
-                        g += Color.green(px) * w
-                        b += Color.blue(px) * w
+                hStarts[x] = start
+                hWeights[x] = FloatArray(count) { (weights[it] / weightSum).toFloat() }
+            }
+
+            // Sliding window cache of horizontally-filtered rows (at most 2 * LANCZOS_A rows in memory at any time)
+            // Memory footprint: ~6 rows * dstW * 4 floats ~= 100 KB instead of 244 MB!
+            val rowCache = HashMap<Int, FloatArray>(16)
+
+            fun getResampledRow(sy: Int): FloatArray {
+                return rowCache.getOrPut(sy) {
+                    val row = FloatArray(dstW * 4)
+                    val srcRowOffset = sy * srcW
+                    for (x in 0 until dstW) {
+                        val start = hStarts[x]
+                        val weights = hWeights[x]
+                        var r = 0f; var g = 0f; var b = 0f; var a = 0f
+                        for (i in 0 until weights.size) {
+                            val px = srcPixels[srcRowOffset + start + i]
+                            val w = weights[i]
+                            a += ((px ushr 24) and 0xFF) * w
+                            r += ((px ushr 16) and 0xFF) * w
+                            g += ((px ushr 8) and 0xFF) * w
+                            b += (px and 0xFF) * w
+                        }
+                        val base = x * 4
+                        row[base] = r
+                        row[base + 1] = g
+                        row[base + 2] = b
+                        row[base + 3] = a
                     }
-                    val base = xOffset + y * 4
-                    intermediate[base    ] = (r / weightSum).toFloat()
-                    intermediate[base + 1] = (g / weightSum).toFloat()
-                    intermediate[base + 2] = (b / weightSum).toFloat()
-                    intermediate[base + 3] = (a / weightSum).toFloat()
+                    row
                 }
             }
 
-            // Vertical pass from intermediate into dst
+            // Vertical pass from intermediate rows directly into dstPixels
             for (y in 0 until dstH) {
                 val srcYf = (y + 0.5) * scaleY - 0.5
                 val start = (floor(srcYf).toInt() - LANCZOS_A + 1).coerceAtLeast(0)
                 val end   = (floor(srcYf).toInt() + LANCZOS_A).coerceAtMost(srcH - 1)
-                val weights = DoubleArray(end - start + 1) { lanczosKernel(srcYf - (start + it)) }
+                val count = end - start + 1
+                val weights = DoubleArray(count) { lanczosKernel(srcYf - (start + it)) }
                 val weightSum = weights.sum().coerceAtLeast(1e-9)
+
+                // Evict rows that will never be used again
+                rowCache.keys.retainAll { it >= start }
+
+                // Pre-warm needed rows
+                for (sy in start..end) {
+                    getResampledRow(sy)
+                }
+
                 val yDstOffset = y * dstW
                 for (x in 0 until dstW) {
-                    var r = 0.0; var g = 0.0; var b = 0.0; var a = 0.0
-                    val xOffset = x * srcH * 4
-                    for ((i, sy) in (start..end).withIndex()) {
-                        val base = xOffset + sy * 4
-                        val w = weights[i]
-                        r += intermediate[base    ] * w
-                        g += intermediate[base + 1] * w
-                        b += intermediate[base + 2] * w
-                        a += intermediate[base + 3] * w
+                    var r = 0f; var g = 0f; var b = 0f; var a = 0f
+                    val base = x * 4
+                    for (i in 0 until count) {
+                        val sy = start + i
+                        val intermediateRow = rowCache[sy] ?: continue
+                        val w = (weights[i] / weightSum).toFloat()
+                        r += intermediateRow[base] * w
+                        g += intermediateRow[base + 1] * w
+                        b += intermediateRow[base + 2] * w
+                        a += intermediateRow[base + 3] * w
                     }
-                    dstPixels[yDstOffset + x] = Color.argb(
-                        (a / weightSum).roundToInt().coerceIn(0, 255),
-                        (r / weightSum).roundToInt().coerceIn(0, 255),
-                        (g / weightSum).roundToInt().coerceIn(0, 255),
-                        (b / weightSum).roundToInt().coerceIn(0, 255)
-                    )
+                    dstPixels[yDstOffset + x] =
+                        (a.roundToInt().coerceIn(0, 255) shl 24) or
+                        (r.roundToInt().coerceIn(0, 255) shl 16) or
+                        (g.roundToInt().coerceIn(0, 255) shl 8) or
+                        b.roundToInt().coerceIn(0, 255)
                 }
             }
 
             val dst = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
             dst.setPixels(dstPixels, 0, dstW, 0, 0, dstW, dstH)
             return dst
+        }
+
+        private suspend fun Context.decodeSourceBitmap(
+            link: FileUrl,
+            image: MangaImage?
+        ): Bitmap? {
+            val localFile = File(link.url)
+            return when {
+                localFile.exists() -> {
+                    val glideBitmap = try {
+                        Glide.with(this)
+                            .asBitmap()
+                            .load(localFile.absoluteFile)
+                            .diskCacheStrategy(DiskCacheStrategy.NONE)
+                            .submit()
+                            .get()
+                    } catch (_: Exception) { null }
+                    glideBitmap ?: try {
+                        localFile.inputStream().use { decodeWithLibvips(it) }
+                    } catch (_: Exception) { null }
+                }
+                link.url.startsWith("content://") -> {
+                    val glideBitmap = try {
+                        Glide.with(this)
+                            .asBitmap()
+                            .load(Uri.parse(link.url))
+                            .diskCacheStrategy(DiskCacheStrategy.NONE)
+                            .submit()
+                            .get()
+                    } catch (_: Exception) { null }
+                    glideBitmap ?: try {
+                        contentResolver.openInputStream(Uri.parse(link.url))?.use { decodeWithLibvips(it) }
+                    } catch (_: Exception) { null }
+                }
+                MangaImageFetcher.isDataUri(link.url) -> {
+                    MangaImageFetcher.decodeDataUri(link.url)?.let { MangaImageFetcher.decodeBitmap(it) }
+                }
+                else -> {
+                    // The page's own source first (headers, cookies and interceptors of
+                    // the extension), then the URL-keyed cache entry.
+                    val imageData = MangaImageFetcher.imageDataFor(image, link.url)
+                    val cachedBitmap = imageData?.fetchAndProcessImage(
+                        imageData.page,
+                        imageData.source
+                    )
+                    val headers = MangaImageFetcher.validHeaders(link.headers)
+                    // A page with a source never falls back to a plain request: that skipped
+                    // the source's headers, rate limit and descramble interceptors.
+                    cachedBitmap ?: if (imageData != null || !link.url.startsWith("http")) null else run {
+                        val glideBitmap = try {
+                            Glide.with(this)
+                                .asBitmap()
+                                .load(GlideUrl(link.url) { headers })
+                                .diskCacheStrategy(DiskCacheStrategy.DATA)
+                                .submit()
+                                .get()
+                        } catch (_: Exception) {
+                            null
+                        }
+                        glideBitmap ?: run {
+                            try {
+                                val okHttpClient = uy.kohesive.injekt.Injekt.get<OkHttpClient>()
+                                val requestBuilder = Request.Builder().url(link.url)
+                                headers.forEach { (k, v) -> requestBuilder.header(k, v) }
+                                okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+                                    if (response.isSuccessful) {
+                                        response.body.byteStream().use { decodeWithLibvips(it) }
+                                    } else null
+                                }
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

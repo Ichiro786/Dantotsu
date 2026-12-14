@@ -438,19 +438,48 @@ class DownloadsManager(private val context: Context) {
 
         private val lock = Any()
 
+        // Providers can return a stale listing right after createDirectory, which made the next
+        // lookup miss the fresh folder and SAF create "Title (1)" for the episode. Remember
+        // folders we resolved so a title always maps to a single directory.
+        private val folderCache = java.util.concurrent.ConcurrentHashMap<String, DocumentFile>()
+        private val DUP_SUFFIX = Regex("""^.*\s*\(\d+\)$""")
+        private const val DUP_RETRIES = 3
+        private const val DUP_RETRY_DELAY_MS = 100L
+
         private fun DocumentFile.findOrCreateFolder(
             name: String, overwrite: Boolean
         ): DocumentFile? {
             val validName = name.findValidName()
+            val key = "$uri/${validName.lowercase()}"
             synchronized(lock) {
-                return if (overwrite) {
+                if (overwrite) {
+                    folderCache.remove(key)
                     findFolder(validName)?.delete()
-                    createDirectory(validName)
-                } else {
-                    val folder = findFolder(validName)
-                    folder ?: createDirectory(validName)
+                    return createDirectory(validName)?.also { folderCache[key] = it }
                 }
+                folderCache[key]?.let { cached ->
+                    if (cached.exists()) return cached
+                    folderCache.remove(key)
+                }
+                val folder = findFolder(validName) ?: createOrResolveFolder(validName)
+                if (folder != null) folderCache[key] = folder
+                return folder
             }
+        }
+
+        private fun DocumentFile.createOrResolveFolder(validName: String): DocumentFile? {
+            val newDir = createDirectory(validName) ?: return null
+            val newName = newDir.name ?: return newDir
+            if (newName == validName || !newName.matches(DUP_SUFFIX)) return newDir
+            repeat(DUP_RETRIES) {
+                val realFolder = findFolder(validName)
+                if (realFolder != null && realFolder.uri != newDir.uri) {
+                    try { newDir.delete() } catch (_: Exception) {}
+                    return realFolder
+                }
+                Thread.sleep(DUP_RETRY_DELAY_MS)
+            }
+            return newDir
         }
 
         /**

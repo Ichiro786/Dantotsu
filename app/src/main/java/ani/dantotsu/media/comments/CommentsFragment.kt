@@ -11,6 +11,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.PopupMenu
 import androidx.core.animation.doOnEnd
 import androidx.core.content.res.ResourcesCompat
@@ -24,18 +26,24 @@ import ani.dantotsu.connections.anilist.Anilist
 import ani.dantotsu.connections.comments.Comment
 import ani.dantotsu.connections.comments.CommentResponse
 import ani.dantotsu.connections.comments.CommentsAPI
-import ani.dantotsu.databinding.DialogEdittextBinding
-import ani.dantotsu.databinding.FragmentCommentsBinding
+import ani.dantotsu.util.TextBoxState
+import ani.dantotsu.util.textBoxView
+import ani.dantotsu.getThemeColor
 import ani.dantotsu.loadImage
 import ani.dantotsu.media.MediaNameAdapter
 import ani.dantotsu.media.anime.getEpisode
 import ani.dantotsu.media.MediaDetailsActivity
+import ani.dantotsu.media.Media
+import ani.dantotsu.media.Selected
+import ani.dantotsu.media.manga.MangaChapter
 import ani.dantotsu.media.MediaDetailsViewModel
 import ani.dantotsu.notifications.comment.MediaNameFetch
 import ani.dantotsu.setBaseline
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.snackString
+import ani.dantotsu.toast
+import ani.dantotsu.util.LocalMediaUploader
 import ani.dantotsu.util.Logger
 import ani.dantotsu.util.customAlertDialog
 import com.xwray.groupie.GroupieAdapter
@@ -51,8 +59,8 @@ import java.util.TimeZone
 
 @SuppressLint("ClickableViewAccessibility")
 class CommentsFragment : Fragment() {
-    private var _binding: FragmentCommentsBinding? = null
-    val binding get() = _binding!!
+    private lateinit var ui: CommentsUi
+    private val list get() = ui.list
     val activity: MediaDetailsActivity get() = requireActivity() as MediaDetailsActivity
     private var interactionState = InteractionState.NONE
     private var commentWithInteraction: CommentItem? = null
@@ -67,33 +75,70 @@ class CommentsFragment : Fragment() {
     var totalPages = 1
     private var userProgress: Int? = null
     private var totalEpisodesOrChapters: Int? = null
+    private var mediaStatus: String? = null
     private var isAnime: Boolean = true
     private var commentsLoaded = false
     private var isAutoFilterOn = false
     private var isSpoilerMode = false
     private var markwonTextWatcher: TextWatcher? = null
     private var limitTextWatcher: TextWatcher? = null
+    private val pickMediaLauncher =
+        registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            val ctx = context ?: return@registerForActivityResult
+            val mediaActivity = activity
+            if (!mediaActivity.bindingReady) return@registerForActivityResult
+            val attachBtn = mediaActivity.binding.commentAttachMedia
+            attachBtn.isEnabled = false
+            attachBtn.alpha = 0.25f
+            toast("Uploading image...")
+            viewLifecycleOwner.lifecycleScope.launch {
+                try {
+                    val outcome = LocalMediaUploader.uploadUri(ctx, uri).getOrThrow()
+                    val currentText = mediaActivity.binding.commentInput.text.toString()
+                    val imageMarkdown = "![image](${outcome.url})"
+                    val newText = if (currentText.isEmpty()) imageMarkdown else "$currentText\n$imageMarkdown"
+                    mediaActivity.binding.commentInput.setText(newText)
+                    mediaActivity.binding.commentInput.setSelection(newText.length)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    toast(e.message ?: "Failed to upload image")
+                } finally {
+                    if (mediaActivity.bindingReady) {
+                        mediaActivity.binding.commentAttachMedia.isEnabled = true
+                        mediaActivity.binding.commentAttachMedia.alpha = 0.5f
+                    }
+                }
+            }
+        }
 
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        _binding = FragmentCommentsBinding.inflate(inflater, container, false)
-        binding.commentsLayout.isNestedScrollingEnabled = true
-        return binding.root
+        val recycler = androidx.recyclerview.widget.RecyclerView(requireContext()).apply {
+            layoutManager = LinearLayoutManager(requireContext())
+            clipToPadding = false
+        }
+        ui = CommentsUi(recycler)
+        return androidx.compose.ui.platform.ComposeView(requireContext()).apply {
+            setViewCompositionStrategy(androidx.compose.ui.platform.ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent { ani.dantotsu.ui.theme.DantotsuTheme { CommentsScreen(ui) } }
+        }
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
-        _binding?.commentsList?.adapter = null
-        _binding = null
+        ui.list.adapter = null
         (activity as? MediaDetailsActivity)?.binding?.let { actBinding ->
             markwonTextWatcher?.let { actBinding.commentInput.removeTextChangedListener(it) }
             limitTextWatcher?.let { actBinding.commentInput.removeTextChangedListener(it) }
             actBinding.commentInput.onFocusChangeListener = null
             actBinding.commentLabel.setOnClickListener(null)
             actBinding.commentSpoiler.setOnClickListener(null)
+            actBinding.commentAttachMedia.setOnClickListener(null)
             actBinding.commentGif.setOnClickListener(null)
             actBinding.commentSend.setOnClickListener(null)
         }
@@ -104,15 +149,12 @@ class CommentsFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        // The host can be mid-bail after a process death; it has no views to anchor to.
         if (!activity.bindingReady) return
         val baselineAnchor = activity.binding.mediaBottomBarContainer ?: activity.binding.commentMessageContainer
-        baselineAnchor?.let {
-            // If it's the unified container, it already has navBarHeight padding, so don't include it again.
+        baselineAnchor.let {
             val includeSystemPaddings = it != activity.binding.mediaBottomBarContainer
-            binding.commentsLayout.setBaseline(it, includeSystemNavBar = includeSystemPaddings)
+            (view as ViewGroup).setBaseline(it, includeSystemNavBar = includeSystemPaddings)
         }
-        //get the media id from the intent
         val mediaId = arguments?.getInt("mediaId") ?: -1
         mediaName = arguments?.getString("mediaName") ?: "unknown"
         if (mediaId == -1) {
@@ -123,105 +165,91 @@ class CommentsFragment : Fragment() {
         if (mediaName.isNotBlank() && !mediaName.equals("unknown", ignoreCase = true)) {
             MediaNameFetch.cacheMedia(mediaId, mediaName)
         }
-        backgroundColor = (binding.root.background as? ColorDrawable)?.color ?: 0
+        backgroundColor = requireContext().getThemeColor(android.R.attr.colorBackground)
 
         val markwon = buildMarkwon(activity, fragment = this@CommentsFragment)
-
         activity.binding.commentUserAvatar.loadImage(Anilist.avatar)
         val markwonEditor = MarkwonEditor.create(markwon)
         val watcher = MarkwonEditorTextWatcher.withProcess(markwonEditor)
         markwonTextWatcher = watcher
         activity.binding.commentInput.addTextChangedListener(watcher)
 
-        val isOfflineOrLocal = !ani.dantotsu.isOnline(activity)
+        setupCommentsRefresh()
 
-        binding.commentsRefresh.setOnRefreshListener {
-            val refreshOffline = !ani.dantotsu.isOnline(activity)
-            if (refreshOffline) {
-                binding.commentsRefresh.isRefreshing = false
-                return@setOnRefreshListener
-            }
-            binding.commentsOfflineText.visibility = View.GONE
-            binding.commentsListContainer.visibility = View.VISIBLE
-            binding.openRules.visibility = View.VISIBLE
-            binding.commentFilter.visibility = View.VISIBLE
-            binding.commentSort.visibility = View.VISIBLE
+        list.adapter = androidx.recyclerview.widget.ConcatAdapter(commentsHeaderAdapter(ui), adapter)
+        adapter.add(section)
+
+        val model: MediaDetailsViewModel by activityViewModels()
+        model.getMedia().observe(viewLifecycleOwner) { newMedia ->
+            handleMediaUpdate(newMedia)
+        }
+
+        setupSortAndRulesButtons()
+        setupFilterButtons()
+        setupScrollPagination()
+        setupCommentInputUi()
+        setupSendButton()
+    }
+
+    private fun setupCommentsRefresh() {
+        ui.onRefresh = refresh@{
+            if (!ani.dantotsu.isOnline(activity)) return@refresh
+            ui.refreshing = true
+            ui.offline = false
             activity.binding.commentMessageContainer.visibility =
                 if (CommentsAPI.authToken != null) View.VISIBLE else View.GONE
 
             viewLifecycleOwner.lifecycleScope.launch {
                 loadAndDisplayComments()
-                _binding?.commentsRefresh?.isRefreshing = false
+                ui.refreshing = false
             }
             activity.binding.commentReplyToContainer.visibility = View.GONE
         }
+    }
 
-        binding.commentsList.adapter = adapter
-        binding.commentsList.layoutManager = LinearLayoutManager(activity)
-        adapter.add(section)
+    private fun handleMediaUpdate(newMedia: Media?) {
+        if (newMedia != null && newMedia.id != 0) {
+            val isOfflineOrLocal = !ani.dantotsu.isOnline(activity)
+            isAnime = newMedia.anime != null
+            userProgress = newMedia.userProgress
+            mediaStatus = newMedia.status
+            totalEpisodesOrChapters = if (isAnime) newMedia.anime?.totalEpisodes else newMedia.manga?.totalChapters
+            updateCurrentProgressButton()
 
-        val model: MediaDetailsViewModel by activityViewModels()
-        model.getMedia().observe(viewLifecycleOwner) { newMedia ->
-            if (newMedia != null && newMedia.id != 0) {
-                isAnime = newMedia.anime != null
-                userProgress = newMedia.userProgress
-                totalEpisodesOrChapters = if (isAnime)
-                    newMedia.anime?.totalEpisodes
-                else
-                    newMedia.manga?.totalChapters
-                updateCurrentProgressButton()
+            if (!commentsLoaded || newMedia.id != this.mediaId) {
+                this.mediaId = newMedia.id
+                commentsLoaded = true
 
-                if (!commentsLoaded || newMedia.id != this.mediaId) {
-                    this.mediaId = newMedia.id
-                    commentsLoaded = true
-
-                    if (isOfflineOrLocal) {
-                        binding.commentsOfflineText.visibility = View.VISIBLE
-                        binding.commentsListContainer.visibility = View.GONE
-                        binding.openRules.visibility = View.GONE
-                        binding.commentFilter.visibility = View.GONE
-                        binding.commentSort.visibility = View.GONE
-                        binding.commentCurrentProgress.visibility = View.GONE
-                        binding.commentsProgressBar.visibility = View.GONE
-                        activity.binding.commentMessageContainer.visibility = View.GONE
-                    } else if (CommentsAPI.authToken != null) {
-                        lifecycleScope.launch {
-                            val commentId = arguments?.getInt("commentId")
-                            if (commentId != null && commentId > 0) {
-                                loadCommentThread(commentId)
-                            } else {
-                                loadAndDisplayComments()
-                            }
+                if (isOfflineOrLocal) {
+                    ui.offline = true
+                    ui.loading = false
+                    activity.binding.commentMessageContainer.visibility = View.GONE
+                } else if (CommentsAPI.authToken != null) {
+                    lifecycleScope.launch {
+                        val commentId = arguments?.getInt("commentId")
+                        if (commentId != null && commentId > 0) {
+                            loadCommentThread(commentId)
+                        } else {
+                            loadAndDisplayComments()
                         }
-                    } else {
-                        activity.binding.commentMessageContainer.visibility = View.GONE
                     }
+                } else {
+                    activity.binding.commentMessageContainer.visibility = View.GONE
                 }
             }
         }
+    }
 
-        binding.commentSort.setOnClickListener { sortView ->
-            val popup = PopupMenu(activity, sortView)
-            popup.setOnMenuItemClickListener { item ->
-                val sortOrder = when (item.itemId) {
-                    R.id.comment_sort_newest -> "newest"
-                    R.id.comment_sort_oldest -> "oldest"
-                    R.id.comment_sort_highest_rated -> "highest_rated"
-                    R.id.comment_sort_lowest_rated -> "lowest_rated"
-                    else -> return@setOnMenuItemClickListener false
-                }
-                PrefManager.setVal(PrefName.CommentSortOrder, sortOrder)
-                viewLifecycleOwner.lifecycleScope.launch {
-                    loadAndDisplayComments()
-                    activity.binding.commentReplyToContainer.visibility = View.GONE
-                }
-                binding.commentsList.scrollToPosition(0)
-                true
+    private fun setupSortAndRulesButtons() {
+        ui.onSort = { sortOrder ->
+            PrefManager.setVal(PrefName.CommentSortOrder, sortOrder)
+            viewLifecycleOwner.lifecycleScope.launch {
+                loadAndDisplayComments()
+                activity.binding.commentReplyToContainer.visibility = View.GONE
             }
-            popup.inflate(R.menu.comments_sort_menu)
-            popup.show()
+            list.scrollToPosition(0)
         }
-        binding.openRules.setOnClickListener {
+        ui.onRules = {
             activity.customAlertDialog().apply {
                 setTitle("Commenting Rules")
                     .setMessage(
@@ -241,14 +269,17 @@ class CommentsFragment : Fragment() {
                 show()
             }
         }
+    }
 
-        binding.commentFilter.setOnClickListener {
+    private fun setupFilterButtons() {
+        ui.onFilter = {
             activity.customAlertDialog().apply {
-                val customView = DialogEdittextBinding.inflate(layoutInflater)
+                val box = TextBoxState()
+                val customView = activity.textBoxView(box, "e.g. 1", singleLine = true, numberMaxLength = 4)
                 setTitle("Enter a chapter/episode number tag")
-                setCustomView(customView.root)
+                setCustomView(customView)
                 setPosButton("OK") {
-                    val text = customView.dialogEditText.text.toString()
+                    val text = box.text
                     filterTag = text.toIntOrNull()
                     updateCurrentProgressButton()
                     lifecycleScope.launch {
@@ -267,9 +298,9 @@ class CommentsFragment : Fragment() {
             }
         }
 
-        binding.commentCurrentProgress.setOnClickListener {
-            val progress = userProgress ?: return@setOnClickListener
-            if (progress <= 0) return@setOnClickListener
+        ui.onBadge = badge@{
+            val progress = userProgress ?: return@badge
+            if (progress <= 0) return@badge
             if (filterTag != null && filterTag != progress) {
                 filterTag = null
                 isAutoFilterOn = false
@@ -282,9 +313,9 @@ class CommentsFragment : Fragment() {
             }
         }
 
-        binding.commentCurrentProgress.setOnLongClickListener {
-            val progress = userProgress ?: return@setOnLongClickListener false
-            if (progress <= 0) return@setOnLongClickListener false
+        ui.onBadgeLong = badgeLong@{
+            val progress = userProgress ?: return@badgeLong
+            if (progress <= 0) return@badgeLong
             val total = totalEpisodesOrChapters ?: progress
             val maxEp = maxOf(total, progress)
             val label = if (isAnime) "Ep" else "Ch"
@@ -305,26 +336,28 @@ class CommentsFragment : Fragment() {
             }
             true
         }
+    }
 
+    private fun setupScrollPagination() {
         var isFetching = false
-        binding.commentsList.setOnTouchListener(
+        list.setOnTouchListener(
             object : View.OnTouchListener {
                 override fun onTouch(v: View?, event: MotionEvent?): Boolean {
                     if (event?.action == MotionEvent.ACTION_UP) {
-                        if (!binding.commentsList.canScrollVertically(1) && !isFetching &&
-                            (binding.commentsList.layoutManager as LinearLayoutManager).findLastVisibleItemPosition() == (binding.commentsList.adapter!!.itemCount - 1)
-                        ) {
+                        val layoutManager = list.layoutManager as? LinearLayoutManager
+                        val lastVisible = layoutManager?.findLastVisibleItemPosition() ?: -1
+                        val totalCount = list.adapter?.itemCount ?: 0
+                        if (!list.canScrollVertically(1) && !isFetching && lastVisible == totalCount - 1) {
                             if (pagesLoaded < totalPages && totalPages > 1) {
-                                binding.commentBottomRefresh.visibility = View.VISIBLE
+                                ui.bottomRefresh = true
                                 loadMoreComments()
                                 viewLifecycleOwner.lifecycleScope.launch {
                                     kotlinx.coroutines.delay(1000)
                                     withContext(Dispatchers.Main) {
-                                        _binding?.commentBottomRefresh?.visibility = View.GONE
+                                        ui.bottomRefresh = false
                                     }
                                 }
                             } else {
-                                //snackString("No more comments") fix spam?
                                 Logger.log("No more comments")
                             }
                         }
@@ -355,7 +388,7 @@ class CommentsFragment : Fragment() {
                         )
                     }
                 }
-                //adds additional comments to the section
+
                 private suspend fun updateUIWithComment(comment: Comment) {
                     withContext(Dispatchers.Main) {
                         section.add(
@@ -371,16 +404,14 @@ class CommentsFragment : Fragment() {
                     }
                 }
             })
+    }
 
+    private fun setupCommentInputUi() {
         val limitWatcher = object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
-            }
-
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-            }
-
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: android.text.Editable?) {
-                if ((activity.binding.commentInput.text.length) > 300) {
+                if (activity.binding.commentInput.text.length > 300) {
                     activity.binding.commentInput.text.delete(
                         300,
                         activity.binding.commentInput.text.length
@@ -405,64 +436,43 @@ class CommentsFragment : Fragment() {
                     activity.binding.commentInput.layoutParams = layoutParams
                 }
                 anim.duration = 300
-
                 anim.start()
                 anim.doOnEnd {
                     activity.binding.commentLabel.visibility = View.VISIBLE
                     activity.binding.commentSend.visibility = View.VISIBLE
                     activity.binding.commentSpoiler.visibility = View.VISIBLE
+                    activity.binding.commentAttachMedia.visibility = View.VISIBLE
                     activity.binding.commentGif.visibility = View.VISIBLE
-                    activity.binding.commentLabel.animate().translationX(0f).setDuration(300)
-                        .start()
+                    activity.binding.commentLabel.animate().translationX(0f).setDuration(300).start()
                     activity.binding.commentSend.animate().translationX(0f).setDuration(300).start()
                 }
             }
 
             activity.binding.commentLabel.setOnClickListener {
-                //alert dialog to enter a number, with a cancel and ok button
                 activity.customAlertDialog().apply {
-                    val customView = DialogEdittextBinding.inflate(layoutInflater)
+                    val box = TextBoxState()
+                val customView = activity.textBoxView(box, "e.g. 1", singleLine = true, numberMaxLength = 4)
                     setTitle("Enter a chapter/episode number tag")
-                    setCustomView(customView.root)
+                    setCustomView(customView)
                     setPosButton("OK") {
-                        val text = customView.dialogEditText.text.toString()
+                        val text = box.text
                         tag = text.toIntOrNull()
-                        if (tag == null) {
-                            activity.binding.commentLabel.background = ResourcesCompat.getDrawable(
-                                resources,
-                                R.drawable.ic_label_off_24,
-                                null
-                            )
-                        } else {
-                            activity.binding.commentLabel.background = ResourcesCompat.getDrawable(
-                                resources,
-                                R.drawable.ic_label_24,
-                                null
-                            )
-                        }
+                        val iconRes = if (tag == null) R.drawable.ic_label_off_24 else R.drawable.ic_label_24
+                        activity.binding.commentLabel.background = ResourcesCompat.getDrawable(resources, iconRes, null)
                     }
                     setNeutralButton("Clear") {
                         tag = null
-                        activity.binding.commentLabel.background = ResourcesCompat.getDrawable(
-                            resources,
-                            R.drawable.ic_label_off_24,
-                            null
-                        )
+                        activity.binding.commentLabel.background = ResourcesCompat.getDrawable(resources, R.drawable.ic_label_off_24, null)
                     }
                     setNegButton("Cancel") {
                         tag = null
-                        activity.binding.commentLabel.background = ResourcesCompat.getDrawable(
-                            resources,
-                            R.drawable.ic_label_off_24,
-                            null
-                        )
+                        activity.binding.commentLabel.background = ResourcesCompat.getDrawable(resources, R.drawable.ic_label_off_24, null)
                     }
                     show()
                 }
             }
         }
 
-        // Spoiler toggle button
         activity.binding.commentSpoiler.setOnClickListener {
             isSpoilerMode = !isSpoilerMode
             activity.binding.commentSpoiler.alpha = if (isSpoilerMode) 1f else 0.5f
@@ -472,7 +482,12 @@ class CommentsFragment : Fragment() {
             )
         }
 
-        // GIF picker button
+        activity.binding.commentAttachMedia.setOnClickListener {
+            pickMediaLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        }
+
         activity.binding.commentGif.setOnClickListener {
             val gifPicker = GifPickerBottomDialog.newInstance()
             gifPicker.setOnGifSelectedListener { gifUrl ->
@@ -484,13 +499,14 @@ class CommentsFragment : Fragment() {
             }
             gifPicker.show(childFragmentManager, "gifPicker")
         }
+    }
 
+    private fun setupSendButton() {
         activity.binding.commentSend.setOnClickListener {
             if (CommentsAPI.isBanned) {
                 snackString("You are banned from commenting :(")
                 return@setOnClickListener
             }
-
             if (PrefManager.getVal(PrefName.FirstComment)) {
                 showCommentRulesDialog()
             } else {
@@ -533,7 +549,7 @@ class CommentsFragment : Fragment() {
                 if (cleanEp != null) {
                     PrefManager.setCustomVal("${currentMedia.id}_$cleanEp", timestampMs)
                 }
-                ani.dantotsu.media.anime.ExoplayerView.targetStartPosition = timestampMs
+                ani.dantotsu.media.anime.MpvPlayerActivity.targetStartPosition = timestampMs
                 model.onEpisodeClick(currentMedia, targetTag, childFragmentManager, true)
             } else {
                 snackString("Episode $targetTag not found for this provider")
@@ -548,77 +564,99 @@ class CommentsFragment : Fragment() {
         val currentMedia = model.getMedia().value ?: return
 
         if (isAnime) {
-            val ep = currentMedia.anime?.episodes?.getEpisode(tag)
-            if (ep != null) {
-                model.onEpisodeClick(currentMedia, tag, childFragmentManager, true)
-            } else {
-                snackString("Episode $tag not found for this provider")
+            handleAnimeTagClick(model, currentMedia, tag)
+            return
+        }
+
+        val selected = currentMedia.selected
+        if (selected?.sourceIndex == null) {
+            snackString("Please select an extension first")
+            return
+        }
+        val sourceIndex = selected.sourceIndex
+
+        if (currentMedia.format == "NOVEL") {
+            handleNovelTagClick(model, sourceIndex, tag)
+        } else {
+            handleMangaTagClick(model, currentMedia, selected, sourceIndex, tag)
+        }
+    }
+
+    private fun handleAnimeTagClick(model: MediaDetailsViewModel, currentMedia: Media, tag: String) {
+        val ep = currentMedia.anime?.episodes?.getEpisode(tag)
+        if (ep != null) {
+            model.onEpisodeClick(currentMedia, tag, childFragmentManager, true)
+        } else {
+            snackString("Episode $tag not found for this provider")
+        }
+    }
+
+    private fun handleNovelTagClick(model: MediaDetailsViewModel, sourceIndex: Int, tag: String) {
+        val chapters = model.getNovelChapters().value?.get(sourceIndex)
+        val chpResponse = chapters?.find { it.extra?.get("chapterNumber") == tag }
+        if (chpResponse != null) {
+            lifecycleScope.launch {
+                model.loadBook(chpResponse, sourceIndex)
+                val intent = android.content.Intent(activity, ani.dantotsu.media.novel.novelreader.NovelReaderActivity::class.java)
+                startActivity(intent)
             }
         } else {
-            val selected = currentMedia.selected
-            if (selected?.sourceIndex == null) {
-                snackString("Please select an extension first")
-                return
-            }
-            val sourceIndex = selected.sourceIndex
+            snackString("Novel chapter $tag not found")
+        }
+    }
 
-            val isNovel = currentMedia.format == "NOVEL"
-            if (isNovel) {
-                val chapters = model.getNovelChapters().value?.get(sourceIndex)
-                val chpResponse = chapters?.find { it.extra?.get("chapterNumber") == tag }
-                if (chpResponse != null) {
-                    lifecycleScope.launch {
-                        model.loadBook(chpResponse, sourceIndex)
-                        val intent = android.content.Intent(activity, ani.dantotsu.media.novel.novelreader.NovelReaderActivity::class.java)
-                        startActivity(intent)
-                    }
-                } else {
-                    snackString("Novel chapter $tag not found")
-                }
-            } else {
-                val manga = currentMedia.manga ?: run {
-                    snackString("Manga not available")
-                    return
-                }
-                val cachedChapters = model.getMangaChapters().value?.get(sourceIndex)
-                if (manga.chapters.isNullOrEmpty() && cachedChapters != null) {
-                    manga.chapters = cachedChapters
-                }
+    private fun handleMangaTagClick(
+        model: MediaDetailsViewModel,
+        currentMedia: Media,
+        selected: Selected,
+        sourceIndex: Int,
+        tag: String
+    ) {
+        val manga = currentMedia.manga ?: run {
+            snackString("Manga not available")
+            return
+        }
+        val cachedChapters = model.getMangaChapters().value?.get(sourceIndex)
+        if (manga.chapters.isNullOrEmpty() && cachedChapters != null) {
+            manga.chapters = cachedChapters
+        }
 
-                val chp = manga.chapters?.values?.find { chapterMatchesTag(it.number, tag) }
-                if (chp != null) {
-                    model.continueMedia = false
-                    manga.selectedChapter = chp
-                    model.saveSelected(currentMedia.id, selected)
-                    
-                    ani.dantotsu.media.manga.mangareader.ChapterLoaderDialog.newInstance(chp, true)
-                        .show(childFragmentManager, "dialog")
+        val chp = manga.chapters?.values?.find { chapterMatchesTag(it.number, tag) }
+        if (chp != null) {
+            openMangaChapter(model, currentMedia, selected, chp)
+        } else {
+            lifecycleScope.launch {
+                snackString("Loading chapter for tag...")
+                model.loadMangaChapters(currentMedia, sourceIndex)
+                val refreshedChapters = model.getMangaChapters().value?.get(sourceIndex)
+                if (refreshedChapters != null) {
+                    manga.chapters = refreshedChapters
+                }
+                val foundChp =
+                    manga.chapters?.values?.find { chapterMatchesTag(it.number, tag) }
+                if (foundChp != null) {
+                    openMangaChapter(model, currentMedia, selected, foundChp)
                 } else {
-                    lifecycleScope.launch {
-                        snackString("Loading chapter for tag...")
-                        model.loadMangaChapters(currentMedia, sourceIndex)
-                        val refreshedChapters = model.getMangaChapters().value?.get(sourceIndex)
-                        if (refreshedChapters != null) {
-                            manga.chapters = refreshedChapters
-                        }
-                        val foundChp =
-                            manga.chapters?.values?.find { chapterMatchesTag(it.number, tag) }
-                        if (foundChp != null) {
-                            model.continueMedia = false
-                            manga.selectedChapter = foundChp
-                            model.saveSelected(currentMedia.id, selected)
-                            ani.dantotsu.media.manga.mangareader.ChapterLoaderDialog.newInstance(foundChp, true)
-                                .show(childFragmentManager, "dialog")
-                        } else {
-                            snackString("Chapter $tag not found for this provider")
-                        }
-                    }
+                    snackString("Chapter $tag not found for this provider")
                 }
             }
         }
     }
 
-    private fun chapterMatchesTag(chapterNumber: String, tag: String): Boolean {
+    private fun openMangaChapter(
+        model: MediaDetailsViewModel,
+        currentMedia: Media,
+        selected: Selected,
+        chp: MangaChapter
+    ) {
+        model.continueMedia = false
+        currentMedia.manga?.selectedChapter = chp
+        model.saveSelected(currentMedia.id, selected)
+        ani.dantotsu.media.manga.mangareader.ChapterLoaderDialog.newInstance(chp, true)
+            .show(childFragmentManager, "dialog")
+    }
+
+        private fun chapterMatchesTag(chapterNumber: String, tag: String): Boolean {
         if (chapterNumber == tag) return true
 
         val chapterValue = MediaNameAdapter.findChapterNumber(chapterNumber)
@@ -640,69 +678,26 @@ class CommentsFragment : Fragment() {
     private fun updateCurrentProgressButton() {
         val progress = userProgress ?: 0
         if (progress <= 0) {
-            binding.commentCurrentProgress.visibility = View.GONE
+            ui.badge = null
             return
         }
         val label = if (isAnime) "Ep" else "Ch"
         val isManualFilter = filterTag != null && filterTag != progress
         val activeFilter = filterTag ?: progress
-
-        val badge = binding.commentCurrentProgress
         when {
             isManualFilter -> {
-                badge.text = "$label $activeFilter  ✕"
-                badge.alpha = 1f
-                val primaryColor = resolveColorAttr(androidx.appcompat.R.attr.colorPrimary)
-                badge.setTextColor(
-                    resolveColorAttr(com.google.android.material.R.attr.colorOnPrimary)
-                )
-                badge.background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                    cornerRadius = 16f * resources.displayMetrics.density
-                    setColor(primaryColor)
-                }
+                ui.badge = "$label $activeFilter  ✕"
+                ui.badgeStyle = BadgeStyle.FILTERED
             }
             isAutoFilterOn -> {
-                badge.text = "$label $progress"
-                badge.alpha = 1f
-                badge.setTextColor(
-                    resolveColorAttr(android.R.attr.textColorPrimary)
-                )
-                badge.background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                    cornerRadius = 16f * resources.displayMetrics.density
-                    setColor(android.graphics.Color.TRANSPARENT)
-                    setStroke(
-                        (1f * resources.displayMetrics.density).toInt(),
-                        android.graphics.Color.WHITE
-                    )
-                }
+                ui.badge = "$label $progress"
+                ui.badgeStyle = BadgeStyle.AUTO
             }
             else -> {
-                badge.text = "$label $progress"
-                badge.alpha = 0.33f
-                badge.setTextColor(
-                    resolveColorAttr(android.R.attr.textColorPrimary)
-                )
-                badge.background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                    cornerRadius = 16f * resources.displayMetrics.density
-                    setColor(android.graphics.Color.TRANSPARENT)
-                    setStroke(
-                        (1f * resources.displayMetrics.density).toInt(),
-                        android.graphics.Color.WHITE
-                    )
-                }
+                ui.badge = "$label $progress"
+                ui.badgeStyle = BadgeStyle.IDLE
             }
         }
-        badge.visibility = View.VISIBLE
-    }
-
-    private fun resolveColorAttr(attr: Int): Int {
-        val typedArray = activity.obtainStyledAttributes(intArrayOf(attr))
-        val color = typedArray.getColor(0, 0)
-        typedArray.recycle()
-        return color
     }
 
     private fun showTagDialogThenProcess() {
@@ -710,46 +705,48 @@ class CommentsFragment : Fragment() {
             processComment()
             return
         }
-
-        val commentText = activity.binding.commentInput.text.toString()
-        if (commentText.isEmpty()) {
+        if (activity.binding.commentInput.text.isNullOrEmpty()) {
             snackString("Comment cannot be empty")
             return
         }
+        showCommentTagDialog()
+    }
 
+    private fun resolveTagLabelAndTotal(): Pair<String, Int?> {
         val label = if (isAnime) "episode" else "chapter"
-        val total = totalEpisodesOrChapters
-        val defaultProgress = userProgress ?: 0
+        val isOngoing = mediaStatus.equals("RELEASING", ignoreCase = true) ||
+            mediaStatus.equals("NOT_YET_RELEASED", ignoreCase = true)
+        val total = if (!isAnime && isOngoing) null else totalEpisodesOrChapters
+        return label to total
+    }
 
+    private fun updateCommentLabelIcon() {
+        val iconRes = if (tag != null) R.drawable.ic_label_24 else R.drawable.ic_label_off_24
+        activity.binding.commentLabel.background =
+            ResourcesCompat.getDrawable(resources, iconRes, null)
+    }
+
+    private fun showCommentTagDialog() {
+        val (label, total) = resolveTagLabelAndTotal()
+        val defaultProgress = userProgress ?: 0
         activity.customAlertDialog().apply {
-            val customView = DialogEdittextBinding.inflate(layoutInflater)
-            if (defaultProgress > 0) {
-                customView.dialogEditText.setText(defaultProgress.toString())
-            }
-            customView.dialogEditText.hint = if (total != null && total > 0)
-                "1–$total"
-            else
-                "$label number"
+            val box = TextBoxState(if (defaultProgress > 0) defaultProgress.toString() else "")
+            val customView = activity.textBoxView(
+                box,
+                total?.takeIf { it > 0 }?.let { "1–$it" } ?: "$label number",
+                singleLine = true,
+                numberMaxLength = 4,
+            )
             setTitle("Tag $label (optional)")
-            setCustomView(customView.root)
+            setCustomView(customView)
             setPosButton("Send") {
-                val entered = customView.dialogEditText.text.toString().toIntOrNull()
-                if (entered != null && total != null && total > 0 && entered > total) {
-                    snackString("Tag cannot exceed total ${label}s ($total)")
-                    tag = null
-                } else {
-                    tag = entered
-                }
-                activity.binding.commentLabel.background = if (tag != null)
-                    ResourcesCompat.getDrawable(resources, R.drawable.ic_label_24, null)
-                else
-                    ResourcesCompat.getDrawable(resources, R.drawable.ic_label_off_24, null)
+                val entered = box.text.toIntOrNull()
+                applyCommentTag(entered, total, label)
                 processComment()
             }
             setNeutralButton("No tag") {
                 tag = null
-                activity.binding.commentLabel.background =
-                    ResourcesCompat.getDrawable(resources, R.drawable.ic_label_off_24, null)
+                updateCommentLabelIcon()
                 processComment()
             }
             setNegButton(R.string.cancel) {}
@@ -757,9 +754,17 @@ class CommentsFragment : Fragment() {
         }
     }
 
+    private fun applyCommentTag(entered: Int?, total: Int?, label: String) {
+        val exceedsTotal = entered != null && total != null && total > 0 && entered > total
+        if (exceedsTotal) {
+            snackString("Tag cannot exceed total ${label}s ($total)")
+        }
+        tag = if (exceedsTotal) null else entered
+        updateCommentLabelIcon()
+    }
+
     private suspend fun loadAndDisplayComments() {
-        binding.commentsProgressBar.visibility = View.VISIBLE
-        binding.commentsList.visibility = View.GONE
+        ui.loading = true
         section.clear()
         pagesLoaded = 1
 
@@ -791,13 +796,75 @@ class CommentsFragment : Fragment() {
         }
 
         totalPages = comments?.totalPages ?: 1
-        binding.commentsProgressBar.visibility = View.GONE
-        binding.commentsList.visibility = View.VISIBLE
+        ui.loading = false
+    }
+
+    private suspend fun resolveCommentChain(targetComment: Comment): List<Comment> {
+        val commentChain = mutableListOf<Comment>()
+        commentChain.add(targetComment)
+
+        var currentParentId = targetComment.parentCommentId
+        var hops = 0
+        while (currentParentId != null && currentParentId > 0 && hops < 10) {
+            val parent = withContext(Dispatchers.IO) {
+                CommentsAPI.getSingleComment(currentParentId)
+            } ?: break
+            commentChain.add(parent)
+            currentParentId = parent.parentCommentId
+            hops++
+        }
+        return commentChain.reversed()
+    }
+
+    private fun renderCommentChain(threadList: List<Comment>, targetComment: Comment) {
+        val markwon = buildMarkwon(activity, fragment = this@CommentsFragment)
+        var currentParentItem: CommentItem? = null
+
+        threadList.forEachIndexed { index, comment ->
+            if (index == 0) {
+                val rootItem = CommentItem(
+                    comment,
+                    markwon,
+                    section,
+                    this@CommentsFragment,
+                    backgroundColor,
+                    0
+                )
+                if (threadList.size > 1) {
+                    rootItem.updateRepliesVisibility(true)
+                }
+                section.add(rootItem)
+                currentParentItem = rootItem
+            } else {
+                val parent = currentParentItem!!
+                val depth = if (parent.commentDepth + 1 > parent.MAX_DEPTH) parent.commentDepth else parent.commentDepth + 1
+                val targetSection = if (parent.commentDepth + 1 > parent.MAX_DEPTH) parent.parentSection else parent.repliesSection
+                if (depth >= parent.MAX_DEPTH) {
+                    parent.registerSubComment(comment.commentId)
+                }
+                val childItem = CommentItem(
+                    comment,
+                    markwon,
+                    targetSection,
+                    this@CommentsFragment,
+                    backgroundColor,
+                    depth
+                )
+                if (index < threadList.size - 1) {
+                    childItem.updateRepliesVisibility(true)
+                }
+                targetSection.add(childItem)
+                currentParentItem = childItem
+            }
+        }
+
+        if (threadList.size == 1 && (targetComment.replyCount ?: 0) > 0) {
+            currentParentItem?.showReplies()
+        }
     }
 
     private suspend fun loadCommentThread(commentId: Int) {
-        binding.commentsProgressBar.visibility = View.VISIBLE
-        binding.commentsList.visibility = View.GONE
+        ui.loading = true
         section.clear()
 
         val targetComment = withContext(Dispatchers.IO) {
@@ -808,78 +875,13 @@ class CommentsFragment : Fragment() {
             return
         }
 
-        // Traverse up to root parent if this is a reply
-        val commentChain = mutableListOf<Comment>()
-        commentChain.add(targetComment)
-
-        var currentParentId = targetComment.parentCommentId
-        var hops = 0
-        while (currentParentId != null && currentParentId > 0 && hops < 10) {
-            val parent = withContext(Dispatchers.IO) {
-                CommentsAPI.getSingleComment(currentParentId!!)
-            } ?: break
-            commentChain.add(parent)
-            currentParentId = parent.parentCommentId
-            hops++
-        }
-
-        // threadList is ordered from root down to targetComment:
-        // [rootComment, ..., parentComment, targetComment]
-        val threadList = commentChain.reversed()
+        val threadList = resolveCommentChain(targetComment)
 
         withContext(Dispatchers.Main) {
-            val markwon = buildMarkwon(activity, fragment = this@CommentsFragment)
-            var currentParentItem: CommentItem? = null
-
-            threadList.forEachIndexed { index, comment ->
-                if (index == 0) {
-                    val rootItem = CommentItem(
-                        comment,
-                        markwon,
-                        section,
-                        this@CommentsFragment,
-                        backgroundColor,
-                        0
-                    )
-                    if (threadList.size > 1) {
-                        rootItem.updateRepliesVisibility(true)
-                    }
-                    section.add(rootItem)
-                    currentParentItem = rootItem
-                } else {
-                    val parent = currentParentItem!!
-                    val depth =
-                        if (parent.commentDepth + 1 > parent.MAX_DEPTH) parent.commentDepth else parent.commentDepth + 1
-                    val targetSection =
-                        if (parent.commentDepth + 1 > parent.MAX_DEPTH) parent.parentSection else parent.repliesSection
-                    if (depth >= parent.MAX_DEPTH) {
-                        parent.registerSubComment(comment.commentId)
-                    }
-                    val childItem = CommentItem(
-                        comment,
-                        markwon,
-                        targetSection,
-                        this@CommentsFragment,
-                        backgroundColor,
-                        depth
-                    )
-                    // Expand this child's replies if there are subsequent replies in the chain leading to targetComment
-                    if (index < threadList.size - 1) {
-                        childItem.updateRepliesVisibility(true)
-                    }
-                    targetSection.add(childItem)
-                    currentParentItem = childItem
-                }
-            }
-
-            // If target is the root comment and has replies, show its replies
-            if (threadList.size == 1 && (targetComment.replyCount ?: 0) > 0) {
-                currentParentItem?.showReplies()
-            }
+            renderCommentChain(threadList, targetComment)
         }
 
-        binding.commentsProgressBar.visibility = View.GONE
-        binding.commentsList.visibility = View.VISIBLE
+        ui.loading = false
     }
 
     private fun sortComments(comments: List<Comment>?): List<Comment> {

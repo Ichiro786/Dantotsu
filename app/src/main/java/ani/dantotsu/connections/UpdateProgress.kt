@@ -3,7 +3,9 @@ package ani.dantotsu.connections
 import ani.dantotsu.R
 import ani.dantotsu.Refresh
 import ani.dantotsu.connections.anilist.Anilist
+import ani.dantotsu.connections.comick.Comick
 import ani.dantotsu.connections.mal.MAL
+import ani.dantotsu.connections.mangabaka.MangaBaka
 import ani.dantotsu.currContext
 import ani.dantotsu.media.Media
 import ani.dantotsu.media.emptyMedia
@@ -24,6 +26,209 @@ fun updateProgress(media: Media, number: String) {
     val incognito: Boolean = PrefManager.getVal(PrefName.Incognito)
     val rescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
 
+    checkAndAutoDeleteDownload(media, number)
+
+    val progressInt = ani.dantotsu.media.MediaNameAdapter.findEpisodeNumber(number)?.toInt()
+        ?: number.toFloatOrNull()?.toInt()
+        ?: return
+
+    if (incognito) {
+        toast("Sneaky sneaky :3")
+        return
+    }
+
+    if (rescueMode) {
+        queueRescueModeProgress(media, progressInt)
+    } else if (Anilist.userid != null || (media.anime == null && (MangaBaka.token != null || Comick.token != null))) {
+        syncOnlineProgress(media, progressInt)
+    } else {
+        toast(currContext()?.getString(R.string.login_anilist_account))
+    }
+}
+
+private fun queueRescueModeProgress(media: Media, progress: Int) {
+    if (progress > (media.userProgress ?: -1)) {
+        val status = if (media.userStatus == "REPEATING") media.userStatus!! else "CURRENT"
+        val pending = PendingProgressUpdate(
+            mediaId = media.id,
+            idMAL = media.idMAL,
+            isAnime = media.anime != null,
+            progress = progress,
+            status = status,
+        )
+        val existing: List<PendingProgressUpdate> =
+            PrefManager.getVal(PrefName.PendingProgressUpdates, listOf())
+        val updated = existing.filterNot { it.mediaId == media.id } + pending
+        PrefManager.setVal(PrefName.PendingProgressUpdates, updated)
+        CoroutineScope(Dispatchers.IO).launch {
+            MAL.query.editList(media.idMAL, media.anime != null, progress, null, status)
+            if (media.anime == null) {
+                MangaBaka.query.updateProgress(media, progress)
+                Comick.query.updateProgress(media, progress)
+            }
+            toast(currContext()?.getString(R.string.setting_progress, progress))
+        }
+        media.userProgress = progress
+    }
+    Anilist.query.invalidateHomePageCache()
+    Anilist.query.invalidateUserStatusCache()
+    Refresh.all()
+}
+
+private fun syncOnlineProgress(media: Media, progress: Int) {
+    CoroutineScope(Dispatchers.IO).launch {
+        if (progress > (media.userProgress ?: -1)) {
+            val status = if (media.userStatus == "REPEATING") media.userStatus else "CURRENT"
+            if (Anilist.userid != null && media.id > 0) {
+                Anilist.mutation.editList(media.id, progress, status = status)
+            }
+            MAL.query.editList(
+                media.idMAL,
+                media.anime != null,
+                progress,
+                null,
+                status ?: "CURRENT"
+            )
+            if (media.anime == null) {
+                MangaBaka.query.updateProgress(media, progress)
+                Comick.query.updateProgress(media, progress)
+            }
+            toast(currContext()?.getString(R.string.setting_progress, progress))
+            media.userProgress = progress
+        }
+        Anilist.query.invalidateHomePageCache()
+        Anilist.query.invalidateUserStatusCache()
+        Refresh.all()
+    }
+}
+
+/** Sync all pending progress updates (cached during rescue mode) to AniList. */
+// one sync of each kind at a time (they are triggered from several screens and on reconnect)
+private val progressSyncRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+private val deletionSyncRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+fun syncPendingProgressUpdates() {
+
+    if (PrefManager.getVal<Boolean>(PrefName.RescueMode)) return
+    if (Anilist.userid == null) return
+    val pending: List<PendingProgressUpdate> = try {
+        PrefManager.getVal(PrefName.PendingProgressUpdates, listOf())
+    } catch (e: Exception) {
+        PrefManager.setVal(PrefName.PendingProgressUpdates, listOf<PendingProgressUpdate>())
+        return
+    }
+    if (pending.isEmpty()) return
+    if (!progressSyncRunning.compareAndSet(false, true)) return
+    toast(currContext()?.getString(R.string.syncing_progress, pending.size))
+    CoroutineScope(Dispatchers.IO).launch {
+      try {
+        val remaining = pending.toMutableList()
+        for (update in pending) {
+            val success = syncSingleProgressUpdate(update)
+            if (success) {
+                remaining.remove(update)
+            } else if (Anilist.anilistDisabledSignal) {
+                break
+            }
+        }
+        PrefManager.setVal(PrefName.PendingProgressUpdates, remaining)
+        if (remaining.isEmpty()) {
+            toast(currContext()?.getString(R.string.sync_complete))
+        } else {
+            toast(currContext()?.getString(R.string.sync_partial, remaining.size))
+        }
+        Refresh.all()
+      } finally {
+        progressSyncRunning.set(false)
+      }
+    }
+}
+
+// sync changes to anilist in background 
+private fun loadPendingDeletions(): List<PendingDeletion>? {
+    if (PrefManager.getVal<Boolean>(PrefName.RescueMode) || Anilist.userid == null) return null
+    val pending: List<PendingDeletion> = try {
+        PrefManager.getVal(PrefName.PendingDeletions, listOf())
+    } catch (_: Exception) {
+        PrefManager.setVal(PrefName.PendingDeletions, listOf<PendingDeletion>())
+        return null
+    }
+    return pending.ifEmpty { null }
+}
+
+private suspend fun resolveDeletionAnilistId(deletion: PendingDeletion): Int? {
+    if (deletion.idMAL == null || deletion.mediaId != deletion.idMAL) {
+        return deletion.mediaId
+    }
+    val type = if (deletion.isAnime) "ANIME" else "MANGA"
+    return Anilist.query.getMedia(deletion.idMAL, mal = true, type = type)?.id
+}
+
+private fun cleanupPendingUpdatesForDeletion(deletion: PendingDeletion, anilistId: Int) {
+    val removeList = PrefManager.getCustomVal<Set<String>>("removeList", emptySet())
+    PrefManager.setCustomVal("removeList", removeList.minus(anilistId.toString()))
+    val progressUpdates: List<PendingProgressUpdate> =
+        PrefManager.getVal(PrefName.PendingProgressUpdates, listOf())
+    val filteredUpdates = progressUpdates.filterNot { update ->
+        update.mediaId == deletion.mediaId ||
+            (deletion.idMAL != null && update.idMAL == deletion.idMAL && update.mediaId == update.idMAL)
+    }
+    if (filteredUpdates.size != progressUpdates.size) {
+        PrefManager.setVal(PrefName.PendingProgressUpdates, filteredUpdates)
+    }
+}
+
+private suspend fun processSingleDeletion(
+    deletion: PendingDeletion,
+    remaining: MutableList<PendingDeletion>
+): Boolean {
+    if (Anilist.anilistDisabledSignal) return false
+    try {
+        val anilistId = resolveDeletionAnilistId(deletion)
+        if (anilistId == null) {
+            if (Anilist.anilistDisabledSignal) return false
+            remaining.remove(deletion)
+            return true
+        }
+        val fakeMedia = emptyMedia().copy(id = anilistId, idMAL = deletion.idMAL)
+        val listId = Anilist.query.userMediaDetails(fakeMedia).userListId
+        if (listId != null) {
+            Anilist.mutation.deleteList(listId)
+        }
+        cleanupPendingUpdatesForDeletion(deletion, anilistId)
+        if (!Anilist.anilistDisabledSignal) {
+            remaining.remove(deletion)
+        }
+    } catch (_: Exception) {
+    }
+    return !Anilist.anilistDisabledSignal
+}
+
+fun syncPendingDeletions() {
+    val pending = loadPendingDeletions() ?: return
+    if (!deletionSyncRunning.compareAndSet(false, true)) return
+    toast(currContext()?.getString(R.string.syncing_deletions, pending.size))
+    CoroutineScope(Dispatchers.IO).launch {
+      try {
+        val remaining = pending.toMutableList()
+        for (deletion in pending) {
+            if (!processSingleDeletion(deletion, remaining)) break
+        }
+        PrefManager.setVal(PrefName.PendingDeletions, remaining)
+        val msg = if (remaining.isEmpty()) {
+            currContext()?.getString(R.string.sync_complete)
+        } else {
+            currContext()?.getString(R.string.sync_partial, remaining.size)
+        }
+        toast(msg)
+        Refresh.all()
+      } finally {
+        deletionSyncRunning.set(false)
+      }
+    }
+}
+
+private fun checkAndAutoDeleteDownload(media: Media, number: String) {
     val autoDelete = PrefManager.getCustomVal("auto_delete_downloads", false)
     if (autoDelete) {
         val type = if (media.anime != null) MediaType.ANIME else if (media.format == "NOVEL") MediaType.NOVEL else MediaType.MANGA
@@ -44,201 +249,35 @@ fun updateProgress(media: Media, number: String) {
         }
     }
 
-    val progressInt = ani.dantotsu.media.MediaNameAdapter.findEpisodeNumber(number)?.toInt()
-        ?: number.toFloatOrNull()?.toInt()
-        ?: return
-
-    if (!incognito) {
-        if (rescueMode) {
-            // In rescue mode: cache the update for later AL sync and mirror to MAL
-            val a = progressInt
-            if (a > (media.userProgress ?: -1)) {
-                val status = if (media.userStatus == "REPEATING") media.userStatus!! else "CURRENT"
-                val pending = PendingProgressUpdate(
-                    mediaId = media.id,
-                    idMAL = media.idMAL,
-                    isAnime = media.anime != null,
-                    progress = a,
-                    status = status,
-                )
-                val existing: List<PendingProgressUpdate> =
-                    PrefManager.getVal(PrefName.PendingProgressUpdates, listOf())
-                val updated = existing.filterNot { it.mediaId == media.id } + pending
-                PrefManager.setVal(PrefName.PendingProgressUpdates, updated)
-                CoroutineScope(Dispatchers.IO).launch {
-                    MAL.query.editList(
-                        media.idMAL,
-                        media.anime != null,
-                        a, null, status
-                    )
-                    toast(currContext()?.getString(R.string.setting_progress, a))
-                }
-                media.userProgress = a
-            }
-            Anilist.query.invalidateHomePageCache()
-            Anilist.query.invalidateUserStatusCache()
-            Refresh.all()
-        } else if (Anilist.userid != null) {
-            CoroutineScope(Dispatchers.IO).launch {
-                val a = progressInt
-                if (a > (media.userProgress ?: -1)) {
-                    Anilist.mutation.editList(
-                        media.id,
-                        a,
-                        status = if (media.userStatus == "REPEATING") media.userStatus else "CURRENT"
-                    )
-                    MAL.query.editList(
-                        media.idMAL,
-                        media.anime != null,
-                        a, null,
-                        if (media.userStatus == "REPEATING") media.userStatus!! else "CURRENT"
-                    )
-                    toast(currContext()?.getString(R.string.setting_progress, a))
-                    media.userProgress = a
-                }
-                Anilist.query.invalidateHomePageCache()
-                Anilist.query.invalidateUserStatusCache()
-                Refresh.all()
-            }
-        } else {
-            toast(currContext()?.getString(R.string.login_anilist_account))
-        }
-    } else {
-        toast("Sneaky sneaky :3")
-    }
 }
 
-private val progressSyncRunning = java.util.concurrent.atomic.AtomicBoolean(false)
-private val deletionSyncRunning = java.util.concurrent.atomic.AtomicBoolean(false)
-
-/** Sync all pending progress updates (cached during rescue mode) to AniList. */
-fun syncPendingProgressUpdates() {
-
-    if (PrefManager.getVal<Boolean>(PrefName.RescueMode)) return
-    if (Anilist.userid == null) return
-    val pending: List<PendingProgressUpdate> = try {
-        PrefManager.getVal(PrefName.PendingProgressUpdates, listOf())
-    } catch (e: Exception) {
-        PrefManager.setVal(PrefName.PendingProgressUpdates, listOf<PendingProgressUpdate>())
-        return
-    }
-    if (pending.isEmpty()) return
-    if (!progressSyncRunning.compareAndSet(false, true)) return
-    toast(currContext()?.getString(R.string.syncing_progress, pending.size))
-    CoroutineScope(Dispatchers.IO).launch {
-      try {
-        val remaining = pending.toMutableList()
-        for (update in pending) {
-            try {
-                
-                val anilistId: Int = if (update.idMAL != null && update.mediaId == update.idMAL) {
-                    val type = if (update.isAnime) "ANIME" else "MANGA"
-                    val resolved = Anilist.query.getMedia(update.idMAL, mal = true, type = type)?.id
-                    if (resolved == null) {
-                        if (Anilist.anilistDisabledSignal) break
-                        remaining.remove(update)
-                        continue
-                    }
-                    resolved
-                } else {
-                    update.mediaId
+private suspend fun syncSingleProgressUpdate(update: PendingProgressUpdate): Boolean {
+        return try {
+            val anilistId: Int = if (update.idMAL != null && update.mediaId == update.idMAL) {
+                val type = if (update.isAnime) "ANIME" else "MANGA"
+                val resolved = Anilist.query.getMedia(update.idMAL, mal = true, type = type)?.id
+                if (resolved == null) {
+                    return !Anilist.anilistDisabledSignal
                 }
-                Anilist.mutation.editList(
-                    mediaID = anilistId,
-                    progress = update.progress,
-                    score = update.score,
-                    repeat = update.rewatch,
-                    notes = update.notes,
-                    status = update.status,
-                    private = update.isPrivate,
-                    startedAt = update.startDate,
-                    completedAt = update.endDate,
-                    customList = update.customLists,
-                )
-                if (!Anilist.anilistDisabledSignal) {
-                    remaining.remove(update)
-                } else {
-                    break
-                }
-            } catch (_: Exception) {
+                resolved
+            } else {
+                update.mediaId
             }
+            Anilist.mutation.editList(
+                mediaID = anilistId,
+                progress = update.progress,
+                score = update.score,
+                repeat = update.rewatch,
+                notes = update.notes,
+                status = update.status,
+                private = update.isPrivate,
+                startedAt = update.startDate,
+                completedAt = update.endDate,
+                customList = update.customLists,
+            )
+            !Anilist.anilistDisabledSignal
+        } catch (_: Exception) {
+            false
         }
-        PrefManager.setVal(PrefName.PendingProgressUpdates, remaining)
-        if (remaining.isEmpty()) {
-            toast(currContext()?.getString(R.string.sync_complete))
-        } else {
-            toast(currContext()?.getString(R.string.sync_partial, remaining.size))
-        }
-        Refresh.all()
-      } finally {
-        progressSyncRunning.set(false)
-      }
     }
-}
 
-// sync changes to anilist in background 
-fun syncPendingDeletions() {
-    if (PrefManager.getVal<Boolean>(PrefName.RescueMode)) return
-    if (Anilist.userid == null) return
-    val pending: List<PendingDeletion> = try {
-        PrefManager.getVal(PrefName.PendingDeletions, listOf())
-    } catch (e: Exception) {
-        PrefManager.setVal(PrefName.PendingDeletions, listOf<PendingDeletion>())
-        return
-    }
-    if (pending.isEmpty()) return
-    if (!deletionSyncRunning.compareAndSet(false, true)) return
-    toast(currContext()?.getString(R.string.syncing_deletions, pending.size))
-    CoroutineScope(Dispatchers.IO).launch {
-      try {
-        val remaining = pending.toMutableList()
-        for (deletion in pending) {
-            if (Anilist.anilistDisabledSignal) break
-            try {
-                val anilistId: Int = if (deletion.idMAL != null && deletion.mediaId == deletion.idMAL) {
-                    val type = if (deletion.isAnime) "ANIME" else "MANGA"
-                    val resolved = Anilist.query.getMedia(deletion.idMAL, mal = true, type = type)?.id
-                    if (resolved == null) {
-                        if (Anilist.anilistDisabledSignal) break  // AniList down — abort entire sync
-                        remaining.remove(deletion)
-                        continue
-                    }
-                    resolved
-                } else {
-                    deletion.mediaId
-                }
-                val fakeMedia = emptyMedia().copy(id = anilistId, idMAL = deletion.idMAL)
-                val listId = Anilist.query.userMediaDetails(fakeMedia).userListId
-                if (listId != null) {
-                    Anilist.mutation.deleteList(listId)
-                }
-                val removeList = PrefManager.getCustomVal<Set<String>>("removeList", emptySet())
-                PrefManager.setCustomVal("removeList", removeList.minus(anilistId.toString()))
-                val progressUpdates: List<PendingProgressUpdate> =
-                    PrefManager.getVal(PrefName.PendingProgressUpdates, listOf())
-                val filteredUpdates = progressUpdates.filterNot { update ->
-                    update.mediaId == deletion.mediaId ||
-                        (deletion.idMAL != null && update.idMAL == deletion.idMAL && update.mediaId == update.idMAL)
-                }
-                if (filteredUpdates.size != progressUpdates.size) {
-                    PrefManager.setVal(PrefName.PendingProgressUpdates, filteredUpdates)
-                }
-                if (!Anilist.anilistDisabledSignal) {
-                    remaining.remove(deletion)
-                }
-            } catch (_: Exception) {
-            }
-        }
-        PrefManager.setVal(PrefName.PendingDeletions, remaining)
-        if (remaining.isEmpty()) {
-            toast(currContext()?.getString(R.string.sync_complete))
-        } else {
-            toast(currContext()?.getString(R.string.sync_partial, remaining.size))
-        }
-
-        Refresh.all()
-      } finally {
-        deletionSyncRunning.set(false)
-      }
-    }
-}

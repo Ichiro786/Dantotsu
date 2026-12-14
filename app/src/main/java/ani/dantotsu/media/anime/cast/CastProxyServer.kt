@@ -41,12 +41,11 @@ class CastProxyServer(
                 override fun checkServerTrusted(certs: Array<X509Certificate>, authType: String) = Unit
             }
 
-        val insecureSocketFactory = SSLContext.getInstance("TLSv1.2").apply {
-            val trustAllCerts = arrayOf<TrustManager>(naiveTrustManager)
-            init(null, trustAllCerts, SecureRandom())
-        }.socketFactory
+        val sslContext = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf<TrustManager>(naiveTrustManager), SecureRandom())
+        }
 
-        sslSocketFactory(insecureSocketFactory, naiveTrustManager)
+        sslSocketFactory(sslContext.socketFactory, naiveTrustManager)
         hostnameVerifier { _, _ -> true }
         return this
     }
@@ -174,17 +173,17 @@ class CastProxyServer(
             val status = Response.Status.lookup(resp.code) ?: Response.Status.OK
 
             val response = if (resp.isM3U8()) {
-                val body = resp.body?.string() ?: ""
+                val body = resp.body.string()
                 val proxied = proxyM3U8(body, url, headers)
                 newFixedLengthResponse(status, "application/vnd.apple.mpegurl", proxied)
             } else if (resp.isDash()) {
-                val body = resp.body?.string() ?: ""
+                val body = resp.body.string()
                 val proxied = proxyDash(body, url, headers)
                 newFixedLengthResponse(status, "application/dash+xml", proxied)
             } else {
                 val body = resp.body
-                val length = body?.contentLength() ?: -1L
-                val stream = body?.byteStream()
+                val length = body.contentLength()
+                val stream = body.byteStream()
                 val mime = contentType.ifEmpty { "application/octet-stream" }
                 val returnResp = if (length >= 0) {
                     newFixedLengthResponse(status, mime, stream, length)

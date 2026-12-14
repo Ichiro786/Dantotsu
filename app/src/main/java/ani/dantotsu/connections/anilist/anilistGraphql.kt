@@ -1,5 +1,61 @@
 package ani.dantotsu.connections.anilist
 
+const val MEDIA_NODE_GRAPHQL_FIELDS = """
+          id
+          idMal
+          isAdult
+          status(version: 2)
+          chapters
+          episodes
+          nextAiringEpisode { episode }
+          type
+          meanScore
+          startDate{ year }
+          isFavourite
+          format
+          bannerImage
+          countryOfOrigin
+          coverImage { large }
+          title {
+              english
+              romaji
+              userPreferred
+          }
+          mediaListEntry {
+              progress
+              progressVolumes
+              private
+              score(format: POINT_100)
+              status
+          }
+"""
+
+const val REVIEW_GRAPHQL_FIELDS = """
+        id
+        mediaId
+        mediaType
+        summary
+        body(asHtml: true, htmlVersion: 2)
+        rating
+        ratingAmount
+        userRating
+        score
+        private
+        siteUrl
+        createdAt
+        updatedAt
+        user {
+          id
+          name
+          bannerImage
+          avatar {
+            medium
+            large
+          }
+        }
+"""
+
+
 val standardPageInformation = """
   pageInfo {
     total
@@ -28,6 +84,20 @@ fun characterInformation(includeMediaInfo: Boolean) = """
     }
     age
     gender
+    height {
+      initial {
+        metric
+        imperial
+      }
+      min {
+        metric
+        imperial
+      }
+      max {
+        metric
+        imperial
+      }
+    }
     description
     dateOfBirth {
       year
@@ -95,33 +165,7 @@ fun studioInformation(page: Int, perPage: Int) = """
       edges {
         id
         node {
-          id
-          idMal
-          isAdult
-          status(version: 2)
-          chapters
-          episodes
-          nextAiringEpisode { episode }
-          type
-          meanScore
-          startDate{ year }
-          isFavourite
-          format
-          bannerImage
-          countryOfOrigin
-          coverImage { large }
-          title {
-              english
-              romaji
-              userPreferred
-          }
-          mediaListEntry {
-              progress
-              progressVolumes
-              private
-              score(format: POINT_100)
-              status
-          }
+$MEDIA_NODE_GRAPHQL_FIELDS
         }
       }
     }
@@ -154,39 +198,28 @@ fun staffInformation(page: Int, perPage: Int) = """
     age
     yearsActive
     homeTown
+    height {
+      initial {
+        metric
+        imperial
+      }
+      min {
+        metric
+        imperial
+      }
+      max {
+        metric
+        imperial
+      }
+    }
+    description
     staffMedia(page: $page,sort:START_DATE_DESC, perPage: $perPage) {
       $standardPageInformation
       edges {
         staffRole
         id
         node {
-          id
-          idMal
-          isAdult
-          status(version: 2)
-          chapters
-          episodes
-          nextAiringEpisode { episode }
-          type
-          meanScore
-          startDate{ year }
-          isFavourite
-          format
-          bannerImage
-          countryOfOrigin
-          coverImage { large }
-          title {
-              english
-              romaji
-              userPreferred
-          }
-          mediaListEntry {
-              progress
-              progressVolumes
-              private
-              score(format: POINT_100)
-              status
-          }
+$MEDIA_NODE_GRAPHQL_FIELDS
         }
       }
     }
@@ -195,7 +228,7 @@ fun staffInformation(page: Int, perPage: Int) = """
 fun userInformation() = """
     id
     name
-    about(asHtml: true)
+    about(asHtml: true, htmlVersion: 2)
     avatar {
       large
       medium
@@ -293,30 +326,9 @@ fun fullMediaInformation(id: Int) = """
         day
       }
     }
-    reviews(perPage: 3, sort: SCORE_DESC) {
+    reviews(perPage: 10, sort: ID_DESC) {
       nodes {
-        id
-        mediaId
-        mediaType
-        summary
-        body(asHtml: true)
-        rating
-        ratingAmount
-        userRating
-        score
-        private
-        siteUrl
-        createdAt
-        updatedAt
-        user {
-          id
-          name
-          bannerImage
-          avatar {
-            medium
-            large
-          }
-        }
+$REVIEW_GRAPHQL_FIELDS
       }
     }
     ${standardMediaInformation()}
@@ -361,6 +373,7 @@ fun fullMediaInformation(id: Int) = """
     characters(sort: [ROLE, FAVOURITES_DESC], perPage: 25, page: 1) {
       edges {
         role
+        name
         voiceActors {
           id
           name {

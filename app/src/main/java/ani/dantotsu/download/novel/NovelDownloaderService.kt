@@ -24,7 +24,7 @@ import ani.dantotsu.download.DownloadsManager.Companion.getSubDirectory
 import ani.dantotsu.media.Media
 import ani.dantotsu.media.MediaType
 import ani.dantotsu.media.novel.NovelReadFragment
-import ani.dantotsu.parsers.novel.LnReaderNovelParser
+import ani.dantotsu.parsers.HtmlNovelParser
 import ani.dantotsu.snackString
 import ani.dantotsu.util.Logger
 import com.anggrayudi.storage.file.forceDelete
@@ -75,6 +75,7 @@ class NovelDownloaderService : Service() {
     private val mutex = Mutex()
     private var queueJob: Job? = null
     private val queueMutex = Mutex()
+    private val mediaInfoMutex = Mutex()
 
     private val networkHelper = Injekt.get<NetworkHelper>()
 
@@ -449,32 +450,45 @@ class NovelDownloaderService : Service() {
     @OptIn(DelicateCoroutinesApi::class)
     private fun saveMediaInfo(task: DownloadTask, directory: DocumentFile) {
         launchIO {
-            directory.findFile("media.json")?.forceDelete(this@NovelDownloaderService)
-            val file = directory.createFile("application/json", "media.json")
-                ?: throw Exception("File not created")
-            val gson = GsonBuilder()
-                .registerTypeAdapter(SChapter::class.java, InstanceCreator<SChapter> { SChapterImpl() })
-                .create()
-            val mediaJson = gson.toJson(task.sourceMedia)
-            val media = gson.fromJson(mediaJson, Media::class.java)
-            if (media != null) {
-                media.cover  = media.cover?.let  { downloadImage(it, directory, "cover.jpg") }
-                media.banner = media.banner?.let { downloadImage(it, directory, "banner.jpg") }
-                val jsonString = gson.toJson(media)
-                withContext(Dispatchers.Main) {
-                    try {
-                        file.openOutputStream(this@NovelDownloaderService, false).use { output ->
-                            if (output == null) throw Exception("Output stream is null")
-                            output.write(jsonString.toByteArray())
-                        }
-                    } catch (e: android.system.ErrnoException) {
-                        e.printStackTrace()
-                        Toast.makeText(this@NovelDownloaderService, "Error while saving: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            mediaInfoMutex.withLock {
+                try {
+                    val gson = GsonBuilder()
+                        .registerTypeAdapter(SChapter::class.java, InstanceCreator<SChapter> { SChapterImpl() })
+                        .create()
+                    val mediaJson = gson.toJson(task.sourceMedia)
+                    val media = gson.fromJson(mediaJson, Media::class.java) ?: return@withLock
+                    media.cover  = media.cover?.let  { ensureImage(it, directory, "cover.jpg") }
+                    media.banner = media.banner?.let { ensureImage(it, directory, "banner.jpg") }
+                    val jsonString = gson.toJson(media)
+                    directory.findFile("media.json")?.forceDelete(this@NovelDownloaderService)
+                    val file = directory.createFile("application/json", "media.json")
+                        ?: throw IllegalStateException("Failed to create media.json")
+                    file.openOutputStream(this@NovelDownloaderService, false)?.use { output ->
+                        output.write(jsonString.toByteArray())
+                    } ?: throw IllegalStateException("Output stream is null")
+                } catch (e: Exception) {
+                    Logger.log("Failed to save media.json: ${e.message}")
+                    Injekt.get<CrashlyticsInterface>().logException(e)
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            this@NovelDownloaderService,
+                            "Error while saving: ${e.localizedMessage ?: e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
             }
         }
     }
+
+    private suspend fun ensureImage(url: String, directory: DocumentFile, name: String): String? =
+        withContext(Dispatchers.IO) {
+            val existing = directory.findFile(name)
+            if (existing != null && existing.isFile && existing.length() > 0L) {
+                return@withContext existing.uri.toString()
+            }
+            downloadImage(url, directory, name)
+        }
 
     private suspend fun downloadImage(url: String, directory: DocumentFile, name: String): String? =
         withContext(Dispatchers.IO) {
@@ -535,7 +549,7 @@ class NovelDownloaderService : Service() {
         val sourceMedia: Media? = null,
         val coverUrl: String? = null,
         val retries: Int = 2,
-        val lnReaderParser: ani.dantotsu.parsers.novel.LnReaderNovelParser? = null,
+        val lnReaderParser: ani.dantotsu.parsers.HtmlNovelParser? = null,
     )
 
     companion object {
