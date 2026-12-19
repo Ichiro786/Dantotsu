@@ -2,6 +2,7 @@
 
     <style name="Theme.Dantotsu" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="android:statusBarColor">@color/transparent</item>
         <item name="colorOnPrimary">@color/bg_black</item>
         <item name="android:textColor">@color/bg_white</item>
@@ -10,6 +11,7 @@
 
     <style name="Theme.Dantotsu.Blue" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_1_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_1_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_1_primaryContainer</item>
@@ -40,6 +42,7 @@
 
     <style name="Theme.Dantotsu.Green" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_2_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_2_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_2_primaryContainer</item>
@@ -70,6 +73,7 @@
 
     <style name="Theme.Dantotsu.Purple" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_3_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_3_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_3_primaryContainer</item>
@@ -100,6 +104,7 @@
 
     <style name="Theme.Dantotsu.Pink" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_4_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_4_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_4_primaryContainer</item>
@@ -130,6 +135,7 @@
 
     <style name="Theme.Dantotsu.Saikou" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_5_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_5_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_5_primaryContainer</item>
@@ -160,6 +166,7 @@
 
     <style name="Theme.Dantotsu.Red" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_6_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_6_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_6_primaryContainer</item>
@@ -190,6 +197,7 @@
 
     <style name="Theme.Dantotsu.Lavender" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_7_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_7_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_7_primaryContainer</item>
@@ -220,6 +228,7 @@
 
     <style name="Theme.Dantotsu.Ocean" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_8_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_8_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_8_primaryContainer</item>
@@ -250,6 +259,7 @@
 
     <style name="Theme.Dantotsu.Oriax" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/md_theme_dark_9_primary</item>
         <item name="colorOnPrimary">@color/md_theme_dark_9_onPrimary</item>
         <item name="colorPrimaryContainer">@color/md_theme_dark_9_primaryContainer</item>
@@ -280,6 +290,7 @@
 
     <style name="Theme.Dantotsu.Monochrome" parent="Theme.Base">
         <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/darkest_Black</item>
+        <item name="dtSplashBackground">@color/darkest_Black</item>
         <item name="colorPrimary">@color/bg_white</item>
         <item name="colorOnPrimary">@color/bg_black</item>
         <item name="colorPrimaryContainer">@color/bg_white</item>
