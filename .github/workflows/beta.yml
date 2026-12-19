@@ -147,7 +147,10 @@ jobs:
           name: Dantotsu
           retention-days: 5
           compression-level: 9
-          path: "app/build/outputs/apk/google/alpha/app-google-alpha.apk"
+          # ABI splits are on, so there is no app-google-alpha.apk: upload arm64 and universal
+          path: |
+            app/build/outputs/apk/google/alpha/*-arm64-v8a-alpha.apk
+            app/build/outputs/apk/google/alpha/*-universal-alpha.apk
 
     - name: Upload APK to Discord and Telegram
       if: ${{ github.repository == 'rebelonion/Dantotsu' }}
