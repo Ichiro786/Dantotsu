@@ -157,8 +157,11 @@ class IconHandle(icon: Int, visible: Boolean = true) : ViewHandle(visible) {
      */
     fun loadAnimatedImage(res: Int) {
         mainHandler.post {
-            // the drawable already showing is kept, so it is restarted instead of reloaded
             val same = animated && icon == res
+            // this icon was asked for and has not been drawn yet: its first draw still starts it.
+            // (Clearing playOnLoad here left it on its first frame: the opposite glyph.)
+            if (same && playOnLoad) return@post
+            // the drawable already showing is kept, so it is restarted instead of reloaded
             playOnLoad = !same
             setAnimatedImageResource(res)
             if (same) currentAnimation?.start()

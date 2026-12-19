@@ -104,6 +104,12 @@ class DantotsuPlayerView @JvmOverloads constructor(
     private var isScrubbing = false
     var isCompact = false
         private set
+
+    /**
+     * False when the host draws the play button itself (the full player animates it from its own
+     * state observer); two writers on one icon raced and could leave it showing the wrong glyph.
+     */
+    var drivesPlayPauseIcon = true
     private val remoteKeys = PlayerRemoteKeys(this)
 
     /** Told whenever the controls appear or go away, for the activity's back handling. */
@@ -253,7 +259,7 @@ class DantotsuPlayerView @JvmOverloads constructor(
                 updateBufferingView()
                 if (state == PlaybackState.PLAYING) releaseSwitchCover()
                 shutterView?.isVisible = state == PlaybackState.IDLE
-                updatePlayPauseIcon(state == PlaybackState.PLAYING)
+                if (drivesPlayPauseIcon) updatePlayPauseIcon(state == PlaybackState.PLAYING)
                 if (state == PlaybackState.PLAYING && isControllerFullyVisible) {
                     scheduleAutoHide(forceIfPlaying = true)
                 } else if (state == PlaybackState.PAUSED) {

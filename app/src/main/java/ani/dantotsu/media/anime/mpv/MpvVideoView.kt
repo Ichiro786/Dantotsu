@@ -885,7 +885,11 @@ class MpvVideoView @JvmOverloads constructor(
     }
 
     fun togglePlayPause() {
-        if (playWhenReady || _isPlaying.value) pause() else play()
+        // from the real state: mpv pauses itself at the end (keep-open) and on load without clearing
+        // playWhenReady, so playWhenReady alone made a toggle from PAUSED/ENDED pause again
+        val playing = _isPlaying.value ||
+            (playWhenReady && _playbackState.value == PlaybackState.BUFFERING)
+        if (playing) pause() else play()
     }
 
     fun seekTo(positionMs: Long) {

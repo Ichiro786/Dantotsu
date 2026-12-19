@@ -244,6 +244,8 @@ class MpvPlayerActivity : AppCompatActivity() {
     private var playbackPosition: Long = 0
     private var isFullscreen: Int = 0
     private var isPlayerPlaying = false
+    /** What the play button shows: it starts on the play glyph (first frame of anim_play_to_pause). */
+    private var iconShowsPlaying = false
     private val rpcSyncHandler = Handler(Looper.getMainLooper())
     private var lastRpcSentWallMs = 0L
     private var lastRpcPosMs = 0L
@@ -543,6 +545,7 @@ class MpvPlayerActivity : AppCompatActivity() {
     private fun bindControlViews() {
         val controls = playerView.controls
         exoPlay = controls.play
+        playerView.drivesPlayPauseIcon = false // showPlayPauseIcon is the icon's only writer here
         exoSource = controls.source
         exoSettings = controls.settings
         exoSubtitle = controls.sub
@@ -600,9 +603,7 @@ class MpvPlayerActivity : AppCompatActivity() {
         castManager = PlayerCastManager(this, playerView) { isPlaying ->
             isPlayerPlaying = isPlaying
             playerView.keepScreenOn = isPlaying
-            if (!isDestroyed) {
-                exoPlay.loadAnimatedImage(if (isPlaying) R.drawable.anim_play_to_pause else R.drawable.anim_pause_to_play)
-            }
+            showPlayPauseIcon(isPlaying)
             if (initialized && this::episode.isInitialized) {
                 discordManager.updatePresence(media, episode, playerManager.mpvView, isPlaying)
             }
@@ -630,14 +631,22 @@ class MpvPlayerActivity : AppCompatActivity() {
         discordManager.updatePresence(media, episode, mpv, isPlaying)
     }
 
+    /**
+     * The play button's icon has one writer: this. It tracks what the icon shows, apart from
+     * [isPlayerPlaying], which is restored from saved state and snapshotted on release, so a stale
+     * [isPlayerPlaying] can no longer leave the icon showing the opposite of the player.
+     */
+    private fun showPlayPauseIcon(playing: Boolean) {
+        if (iconShowsPlaying == playing || isDestroyed) return
+        iconShowsPlaying = playing
+        exoPlay.loadAnimatedImage(if (playing) R.drawable.anim_play_to_pause else R.drawable.anim_pause_to_play)
+    }
+
     private fun updatePlayingUi(isPlaying: Boolean) {
+        showPlayPauseIcon(isPlaying)
         if (isPlayerPlaying == isPlaying) return
         isPlayerPlaying = isPlaying
         playerView.keepScreenOn = isPlaying
-        exoPlay.startIconAnimation()
-        if (!isDestroyed) {
-            exoPlay.loadAnimatedImage(if (isPlaying) R.drawable.anim_play_to_pause else R.drawable.anim_pause_to_play)
-        }
         scheduleDiscordPresenceSync(isPlaying)
         updatePipActions(isPlaying)
     }
@@ -1120,15 +1129,21 @@ class MpvPlayerActivity : AppCompatActivity() {
         exoPlay.setOnClickListener {
             if (playerManager.isInitialized) {
                 val mpv = playerManager.mpvView
-                isPlayerPlaying = mpv.isPlaying.value
-                exoPlay.startIconAnimation()
-                if (isPlayerPlaying || castManager.isCasting()) {
-                    exoPlay.loadAnimatedImage(R.drawable.anim_pause_to_play)
+                if (castManager.isCasting()) {
+                    // the local player stays paused; the cast callback sets the icon
                     mpv.pause()
-                    castManager.pause()
+                    castManager.togglePlayPause()
+                    return@setOnClickListener
+                }
+                // decide from the player itself (playing, or buffering on its way to play), never
+                // from the icon or a cached flag
+                val playing = mpv.isPlaying.value ||
+                    (mpv.playWhenReady && mpv.playbackState.value == PlaybackState.BUFFERING)
+                showPlayPauseIcon(!playing)
+                if (playing) {
+                    mpv.pause()
                     WatchRoomManager.notifyLocalPlayPause(true, mpv.currentPosition.value)
                 } else {
-                    exoPlay.loadAnimatedImage(R.drawable.anim_play_to_pause)
                     mpv.play()
                     playerView.scheduleAutoHideIfVisible()
                     WatchRoomManager.notifyLocalPlayPause(false, mpv.currentPosition.value)
