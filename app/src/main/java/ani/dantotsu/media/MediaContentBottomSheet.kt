@@ -177,7 +177,7 @@ class MediaContentBottomSheet : ComposeBottomSheetFragment() {
                 )
                 Column(Modifier.weight(1f).padding(start = 12.dp, end = 6.dp)) {
                     Row(Modifier.padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Badge(item.relationType.ifEmpty { "Entry" }, MaterialTheme.colorScheme.primaryContainer, primary)
+                        Badge(item.relationType.ifEmpty { "Entry" }, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
                         if (item.isCurrent) {
                             Box(Modifier.padding(start = 6.dp)) {
                                 Badge(getString(R.string.current), primary, MaterialTheme.colorScheme.onPrimary)

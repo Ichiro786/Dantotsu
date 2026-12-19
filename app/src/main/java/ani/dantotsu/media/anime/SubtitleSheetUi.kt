@@ -152,12 +152,13 @@ private fun IconBox(
     size: Int = 40,
     iconSize: Int = 22,
     background: Color = MaterialTheme.colorScheme.surfaceVariant,
+    tint: Color = MaterialTheme.colorScheme.primary,
 ) {
     Box(
         Modifier.size(size.dp).clip(RoundedCornerShape(12.dp)).background(background),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(iconSize.dp))
+        Icon(painterResource(icon), null, tint = tint, modifier = Modifier.size(iconSize.dp))
     }
 }
 
@@ -472,7 +473,7 @@ private fun LocalTab(ui: SubtitleSheetUi) {
                     Modifier.fillMaxWidth().clickable { ui.onImport() }.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconBox(R.drawable.ic_round_folder_24, background = MaterialTheme.colorScheme.primaryContainer)
+                    IconBox(R.drawable.ic_round_folder_24, background = MaterialTheme.colorScheme.primaryContainer, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                     Column(Modifier.weight(1f).padding(start = 12.dp, end = 8.dp)) {
                         Text(stringResource(R.string.add_local_subtitle), color = MaterialTheme.colorScheme.onSurface, style = poppins(14, FontWeight.SemiBold))
                         Text(

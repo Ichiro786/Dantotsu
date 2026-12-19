@@ -135,7 +135,7 @@ fun InfoRow(icon: Int, title: String, subtitle: String, onClick: () -> Unit) {
                 Modifier.size(40.dp).clip10().background10(MaterialTheme.colorScheme.primaryContainer),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(MaterialTheme.padding.small))
+                Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.padding(MaterialTheme.padding.small))
             }
             Column(Modifier.weight(1f).padding(start = 14.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(

@@ -23,10 +23,8 @@
         <item name="sliderStyle">@style/Widget.Dantotsu.Slider</item>
         <item name="loadingIndicatorStyle">@style/Widget.Dantotsu.LoadingIndicator</item>
         <item name="swipeRefreshLayoutProgressSpinnerBackgroundColor">?attr/colorSurfaceContainerHigh</item>
-        <item name="android:windowSplashScreenAnimationDuration" tools:targetApi="s">1000</item>
-        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="s">
-            @drawable/anim_splash
-        </item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="s">@drawable/splash_icon</item>
+        <item name="android:windowSplashScreenBackground" tools:targetApi="s">?android:colorBackground</item>
         <item name="android:windowLayoutInDisplayCutoutMode" tools:targetApi="o_mr1">shortEdges
         </item>
     </style>
@@ -346,8 +344,9 @@
         <item name="colorOnPrimaryContainer">@color/bg_white</item>
         <item name="colorSecondary">@color/bg_black</item>
         <item name="colorOnSecondary">@color/bg_white</item>
-        <item name="colorSecondaryContainer">@color/bg_black</item>
-        <item name="colorOnSecondaryContainer">@color/bg_white</item>
+        <!-- a tonal grey, not black: slider tracks, nav indicators and chips sit on it -->
+        <item name="colorSecondaryContainer">#C9C9C9</item>
+        <item name="colorOnSecondaryContainer">@color/bg_black</item>
         <item name="colorTertiary">@color/bg_black</item>
         <item name="colorOnTertiary">@color/bg_white</item>
         <item name="colorTertiaryContainer">@color/bg_black</item>
@@ -366,6 +365,13 @@
         <item name="colorOnSurfaceInverse">@color/bg_black</item>
         <item name="colorSurfaceInverse">@color/bg_white</item>
         <item name="colorPrimaryInverse">@color/bg_white</item>
+        <!-- neutral greys instead of the Material baseline's purple-tinted defaults -->
+        <item name="colorOutlineVariant">#BDBDBD</item>
+        <item name="colorSurfaceContainerLowest">#FFFFFF</item>
+        <item name="colorSurfaceContainerLow">#E6E6E6</item>
+        <item name="colorSurfaceContainer">#E0E0E0</item>
+        <item name="colorSurfaceContainerHigh">#D9D9D9</item>
+        <item name="colorSurfaceContainerHighest">#D1D1D1</item>
     </style>
 
     <style name="Theme.Dantotsu.AppWidgetContainerParent" parent="@android:style/Theme.DeviceDefault">

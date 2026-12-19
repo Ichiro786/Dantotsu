@@ -97,7 +97,7 @@ fun SheetTabs(titles: List<String>, selected: Int, onSelect: (Int) -> Unit) {
             ) {
                 Text(
                     title,
-                    color = if (on) MaterialTheme.colorScheme.primary else colorResource(R.color.grey_60),
+                    color = if (on) MaterialTheme.colorScheme.onPrimaryContainer else colorResource(R.color.grey_60),
                     style = poppins(12, FontWeight.SemiBold),
                     textAlign = TextAlign.Center,
                 )

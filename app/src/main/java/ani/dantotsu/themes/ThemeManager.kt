@@ -20,10 +20,13 @@ class ThemeManager(private val context: Activity) {
         val useOLED = PrefManager.getVal(PrefName.UseOLED) && isDarkThemeActive(context)
         val useCustomTheme: Boolean = PrefManager.getVal(PrefName.UseCustomTheme)
         val customTheme: Int = PrefManager.getVal(PrefName.CustomThemeInt)
-        val useSource: Boolean = PrefManager.getVal(PrefName.UseSourceTheme)
+        val theme: String = PrefManager.getVal(PrefName.Theme)
+        // Monochrome has no hue: a per-item cover palette would put the cover's accent (red for a red
+        // cover) on the media screens only, so the unique-theme option does not apply to it.
+        val useSource: Boolean = PrefManager.getVal<Boolean>(PrefName.UseSourceTheme) &&
+            theme != Theme.MONOCHROME.theme
         val useMaterial: Boolean = PrefManager.getVal(PrefName.UseMaterialYou)
         if (!applyColors(useSource, useCustomTheme, customTheme, useMaterial, useOLED, fromImage)) return
-        val theme: String = PrefManager.getVal(PrefName.Theme)
 
         val themeToApply = resolveThemeRes(theme, useOLED)
         val window = context.window
@@ -34,6 +37,11 @@ class ThemeManager(private val context: Activity) {
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
         window.statusBarColor = 0x00000000
         context.setTheme(themeToApply)
+        // The system draws the launch splash before any app code runs; on 33+ it remembers this
+        // style for the next cold start, so the splash icon and background follow the app theme.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && context is ani.dantotsu.MainActivity) {
+            runCatching { context.splashScreen.setSplashScreenTheme(themeToApply) }
+        }
         val hasCustomFont = CustomFontManager.getActiveCustomFontFile() != null
         val useSystemFont = !hasCustomFont && PrefManager.getVal<Boolean>(PrefName.UseSystemFont)
         if (useSystemFont) {
