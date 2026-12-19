@@ -5,6 +5,8 @@ import ani.dantotsu.connections.PendingDeletion
 import ani.dantotsu.connections.PendingProgressUpdate
 import ani.dantotsu.connections.comments.AuthResponse
 import ani.dantotsu.connections.mal.MAL
+import ani.dantotsu.connections.comick.ComickToken
+import ani.dantotsu.connections.mangabaka.MangaBakaToken
 import ani.dantotsu.media.SearchHistory
 import ani.dantotsu.notifications.comment.CommentStore
 import ani.dantotsu.notifications.subscription.SubscriptionStore
@@ -14,6 +16,13 @@ import ani.dantotsu.settings.saving.internal.Pref
 enum class PrefName(val data: Pref) {
     //General
     SharedUserID(Pref(Location.General, Boolean::class, true)),
+    SkipDuplicateChapters(Pref(Location.General, Boolean::class, true)),
+    ChapterCoverThumbnails(Pref(Location.General, Boolean::class, false)),
+    ShowEpisodeRating(Pref(Location.General, Boolean::class, true)),
+    ShowMappedChapterCount(Pref(Location.General, Boolean::class, true)),
+    AutoBackupDir(Pref(Location.Irrelevant, String::class, "")),
+    PlayerBufferSize(Pref(Location.Player, Int::class, 45)),
+    SubtitleTranslateLang(Pref(Location.Player, String::class, "en")),
     OfflineView(Pref(Location.General, Int::class, 0)),
     DownloadManager(Pref(Location.General, Int::class, 0)),
     MaxParallelDownloads(Pref(Location.General, Int::class, 0)),
@@ -66,6 +75,7 @@ enum class PrefName(val data: Pref) {
     ProxyAuthEnabled(Pref(Location.General, Boolean::class, false)),
     AniMangaSearchDirect(Pref(Location.General, Boolean::class, true)),
     DownloadWifiOnly(Pref(Location.General, Boolean::class, false)),
+    DownloadMangaAsCbz(Pref(Location.General, Boolean::class, true)),
     AutoSelectResolutionPriority(Pref(Location.General, Boolean::class, true)),
     PreferredDownloadResolutions(
         Pref(
@@ -84,12 +94,15 @@ enum class PrefName(val data: Pref) {
     EpisodeMetadataSource(Pref(Location.UI, Int::class, 0)),
     UseOLED(Pref(Location.UI, Boolean::class, false)),
     UseSystemFont(Pref(Location.UI, Boolean::class, false)),
+    CustomFontPath(Pref(Location.UI, String::class, "")),
     UseCustomTheme(Pref(Location.UI, Boolean::class, false)),
-    CustomThemeInt(Pref(Location.UI, Int::class, Color.parseColor("#6200EE"))),
+    CustomThemeInt(Pref(Location.UI, Int::class, 0xFF6200EE.toInt())), // #6200EE; a literal keeps PrefName loadable in plain JVM tests
     UseSourceTheme(Pref(Location.UI, Boolean::class, false)),
     UseMaterialYou(Pref(Location.UI, Boolean::class, false)),
     Theme(Pref(Location.UI, String::class, "PURPLE")),
     SkipExtensionIcons(Pref(Location.UI, Boolean::class, false)),
+    BounceEffect(Pref(Location.UI, Boolean::class, true)),
+    BlurAdultCovers(Pref(Location.UI, Boolean::class, false)),
     DarkMode(Pref(Location.UI, Int::class, 0)),
     ShowYtButton(Pref(Location.UI, Boolean::class, true)),
     AnimeDefaultView(Pref(Location.UI, Int::class, 0)),
@@ -102,6 +115,7 @@ enum class PrefName(val data: Pref) {
     SmallView(Pref(Location.UI, Boolean::class, true)),
     CarouselClearLogo(Pref(Location.UI, Boolean::class, true)),
     DefaultStartUpTab(Pref(Location.UI, Int::class, 1)),
+    LayoutMode(Pref(Location.UI, Int::class, 0)),
     HomeLayout(
         Pref(
             Location.UI,
@@ -117,6 +131,7 @@ enum class PrefName(val data: Pref) {
         )
     ),
     BannerAnimations(Pref(Location.UI, Boolean::class, true)),
+    TrailerBanner(Pref(Location.UI, Boolean::class, false)),
     LayoutAnimations(Pref(Location.UI, Boolean::class, true)),
     TrendingScroller(Pref(Location.UI, Boolean::class, true)),
     AnimationSpeed(Pref(Location.UI, Float::class, 1f)),
@@ -129,6 +144,8 @@ enum class PrefName(val data: Pref) {
     FollowerLayout(Pref(Location.UI, Int::class, 0)),
     ShowNotificationRedDot(Pref(Location.UI, Boolean::class, true)),
     HideSpoilerTags(Pref(Location.UI, Boolean::class, true)),
+    ShowUnreadCount(Pref(Location.UI, Boolean::class, true)),
+    AnimeThemesAudioOnly(Pref(Location.UI, Boolean::class, false)),
 
 
     //Player
@@ -163,6 +180,7 @@ enum class PrefName(val data: Pref) {
     AutoSkipRecap(Pref(Location.Player, Boolean::class, false)),
     AutoPlay(Pref(Location.Player, Boolean::class, true)),
     AutoSkipFiller(Pref(Location.Player, Boolean::class, false)),
+    PreloadNextEpisode(Pref(Location.Player, Boolean::class, true)),
     AskIndividualPlayer(Pref(Location.Player, Boolean::class, true)),
     ChapterZeroPlayer(Pref(Location.Player, Boolean::class, true)),
     UpdateForHPlayer(Pref(Location.Player, Boolean::class, false)),
@@ -181,6 +199,32 @@ enum class PrefName(val data: Pref) {
     TorrentEnabled(Pref(Location.Player, Boolean::class, false)),
     UseAdditionalCodec(Pref(Location.Player, Boolean::class, false)),
     AutoSelectServer(Pref(Location.Player, Boolean::class, false)),
+
+    // MPV Specific Preferences
+    MpvHwDec(Pref(Location.Player, String::class, "mediacodec,mediacodec-copy")),
+    MpvGpuNext(Pref(Location.Player, Boolean::class, false)),
+    MpvDebanding(Pref(Location.Player, Int::class, 0)),
+    MpvYuv420p(Pref(Location.Player, Boolean::class, false)),
+    MpvBrightness(Pref(Location.Player, Int::class, 0)),
+    MpvContrast(Pref(Location.Player, Int::class, 0)),
+    MpvSaturation(Pref(Location.Player, Int::class, 0)),
+    MpvGamma(Pref(Location.Player, Int::class, 0)),
+    MpvHue(Pref(Location.Player, Int::class, 0)),
+    MpvAudioPitchCorrection(Pref(Location.Player, Boolean::class, true)),
+    MpvAudioChannels(Pref(Location.Player, String::class, "auto-safe")),
+    MpvAudioDelay(Pref(Location.Player, Int::class, 0)),
+    MpvVolumeBoostCap(Pref(Location.Player, Int::class, 100)),
+    MpvSubAssOverride(Pref(Location.Player, String::class, "yes")),
+    MpvSubDelay(Pref(Location.Player, Int::class, 0)),
+    MpvSubSpeed(Pref(Location.Player, Float::class, 1.0f)),
+    MpvSubSecondaryDelay(Pref(Location.Player, Int::class, 0)),
+    MpvConf(Pref(Location.Player, String::class, "")),
+    MpvInput(Pref(Location.Player, String::class, "")),
+    MpvDemuxerCacheMb(Pref(Location.Player, Int::class, 64)),
+    MpvStatsPage(Pref(Location.Player, Int::class, 0)),
+    MpvCustomButtons(Pref(Location.Player, Set::class, setOf("aspect_ratio", "screenshot", "stats", "audio_track", "sub_track"))),
+    MpvUserScripts(Pref(Location.Player, Set::class, emptySet<String>())),
+    CompactPlayerViewEnabled(Pref(Location.Player, Boolean::class, false)),
 
     //Reader
     ShowSource(Pref(Location.Reader, Boolean::class, true)),
@@ -216,6 +260,11 @@ enum class PrefName(val data: Pref) {
     WebGpuRenderer(Pref(Location.Reader, Boolean::class, false)),
     PagePreloadAmount(Pref(Location.Reader, Int::class, 3)),
     AlwaysShowChapterTransition(Pref(Location.Reader, Boolean::class, false)),
+    ReaderColorFilterMode(Pref(Location.Reader, Int::class, 0)), // 0=None, 1=Grayscale, 2=Inverted, 3=Sepia, 4=Custom
+    ReaderFilterBrightness(Pref(Location.Reader, Float::class, 0f)),
+    ReaderFilterContrast(Pref(Location.Reader, Float::class, 0f)),
+    ReaderFilterSaturation(Pref(Location.Reader, Float::class, 1f)),
+    ReaderFilterTemperature(Pref(Location.Reader, Float::class, 0f)),
     
     // Data Saver
     DataSaverMode(Pref(Location.Reader, Int::class, 0)), // 0=NONE, 1=BANDWIDTH_HERO, 2=WSRV_NL
@@ -246,10 +295,11 @@ enum class PrefName(val data: Pref) {
     //Irrelevant
     Incognito(Pref(Location.Irrelevant, Boolean::class, false)),
     RescueMode(Pref(Location.Irrelevant, Boolean::class, false)),
+    SelectedMediaService(Pref(Location.Irrelevant, String::class, "anilist")),
+    DiscordStatus(Pref(Location.Irrelevant, String::class, "online")),
     PendingProgressUpdates(Pref(Location.Irrelevant, List::class, listOf<PendingProgressUpdate>())),
     PendingDeletions(Pref(Location.Irrelevant, List::class, listOf<PendingDeletion>())),
     OfflineMode(Pref(Location.Irrelevant, Boolean::class, false)),
-    DiscordStatus(Pref(Location.Irrelevant, String::class, "online")),
     DiscordRPCModeAnime(Pref(Location.Irrelevant, String::class, "dantotsu")),
     DiscordRPCModeManga(Pref(Location.Irrelevant, String::class, "dantotsu")),
     DiscordRPCShowIconAnime(Pref(Location.Irrelevant, Boolean::class, true)),
@@ -285,10 +335,16 @@ enum class PrefName(val data: Pref) {
     ),
     UnreadCommentNotifications(Pref(Location.Irrelevant, Int::class, 0)),
     DownloadsDir(Pref(Location.Irrelevant, String::class, "")),
+    // phone remote: not backed up, so a restored backup neither switches it on nor carries keys
+    PhoneRemoteReceiver(Pref(Location.Irrelevant, Boolean::class, false)),
+    RemoteDeviceId(Pref(Location.Irrelevant, String::class, "")),
+    RemotePairedPhones(Pref(Location.Irrelevant, Set::class, setOf<String>())),
+    RemotePairedTvs(Pref(Location.Irrelevant, Set::class, setOf<String>())),
     LocalDir(Pref(Location.Irrelevant, String::class, "")),
     OC(Pref(Location.Irrelevant, Boolean::class, false)),
     RefreshStatus(Pref(Location.Irrelevant, Boolean::class, false)),
     rpcEnabled(Pref(Location.Irrelevant, Boolean::class, true)),
+    DiscordLoginMigrated(Pref(Location.Irrelevant, Boolean::class, false)),
 
     //Protected
     DiscordToken(Pref(Location.Protected, String::class, "")),
@@ -302,6 +358,16 @@ enum class PrefName(val data: Pref) {
     MALAvatar(Pref(Location.Protected, String::class, "")),
     MALCodeChallenge(Pref(Location.Protected, String::class, "")),
     MALToken(Pref(Location.Protected, MAL.ResponseToken::class, "")),
+    MangaBakaUserName(Pref(Location.Protected, String::class, "")),
+    MangaBakaAvatar(Pref(Location.Protected, String::class, "")),
+    MangaBakaUserId(Pref(Location.Protected, String::class, "")),
+    MangaBakaCodeChallenge(Pref(Location.Protected, String::class, "")),
+    MangaBakaToken(Pref(Location.Protected, ani.dantotsu.connections.mangabaka.MangaBakaToken::class, "")),
+    ComickUserName(Pref(Location.Protected, String::class, "")),
+    ComickAvatar(Pref(Location.Protected, String::class, "")),
+    ComickUserId(Pref(Location.Protected, String::class, "")),
+    ComickCodeChallenge(Pref(Location.Protected, String::class, "")),
+    ComickToken(Pref(Location.Protected, ani.dantotsu.connections.comick.ComickToken::class, "")),
     AppPassword(Pref(Location.Protected, String::class, "")),
     BiometricToken(Pref(Location.Protected, String::class, "")),
     OverridePassword(Pref(Location.Protected, Boolean::class, false)),

@@ -340,12 +340,14 @@ class WebGpuReaderView(
         if (isContinuous) {
             continuousViewer?.state?.apply {
                 backgroundColor = bgColor
+                doubleTapGesturesEnabled = true
                 onTap = { _ ->
                     mainHandler.post {
                         retryFailedPages()
                         activity.handleController()
                     }
                 }
+                onLongTap = { _ -> onLongTapCurrent() }
                 fetchPage = { delta -> getPageForDelta(delta) }
                 // fetchPage(n) is relative to the current page and the viewer moves "current" with
                 // onPageChange while it scrolls (render/UI thread, under the viewer's scroll lock):
@@ -372,11 +374,15 @@ class WebGpuReaderView(
         } else {
             pagedViewer?.state?.apply {
                 transition = if (isVertical) TransitionBasic.Vertical else TransitionBasic
+                doubleTapGesturesEnabled = true
                 onTap = { _ ->
                     mainHandler.post {
                         retryFailedPages()
                         activity.handleController()
                     }
+                }
+                onLongTap = { _ ->
+                    onLongTapCurrent()
                 }
                 fetchPage = { delta -> getPageForDelta(delta) }
                 onPageChange = { delta ->
@@ -627,6 +633,52 @@ class WebGpuReaderView(
             pagedViewer?.state?.animatePageTurnRelative(1)
         }
     }
+
+    fun autoScrollBy(deltaPx: Float) {
+        if (isContinuous) {
+            continuousViewer?.state?.scrollBy(deltaPx)
+        }
+    }
+
+    /** Whether a scroll/turn in [direction] stays inside the timeline (auto-scroll, volume keys). */
+    fun canScrollInDirection(direction: Int, vertical: Boolean): Boolean {
+        if (lastKey < firstKey) return false
+        if (isContinuous) {
+            val s = continuousViewer?.state ?: return false
+            if (!vertical) return false
+            if (direction < 0) {
+                return currentKey > firstKey || s.scrollY > 2f
+            }
+            val remainingCount = lastKey - currentKey
+            if (remainingCount > 20) return true
+            var totalHeight = 0f
+            for (delta in 0..remainingCount) {
+                val page = pageCache[currentKey + delta] ?: return true
+                val h = s.getPageHeight(page)
+                if (h <= 0f) return true
+                totalHeight += h
+                if (delta < remainingCount) totalHeight += s.pageGap
+            }
+            val safeScale = s.scale.takeIf { it > 0.01f } ?: 1f
+            val bandHeight = s.viewportHeight / safeScale
+            val maxScroll = (totalHeight - bandHeight).coerceAtLeast(0f)
+            return s.scrollY < maxScroll - 2f
+        }
+        val state = pagedViewer?.state ?: return false
+        val currentPage = state.getPage(0)
+        if (currentPage != null && currentPage.scale > currentPage.minScale * 1.05f) {
+            return true
+        }
+        val checksChapterStart = if (isReversed) direction > 0 else direction < 0
+        return if (checksChapterStart) currentKey > firstKey else currentKey < lastKey
+    }
+
+    private fun onLongTapCurrent() {
+        if (!activity.defaultSettings.longClickImage) return
+        val slot = slots[currentKey] as? Slot.PageSlot ?: return
+        mainHandler.post { activity.onImageLongClicked(slot.index, slot.image, null) }
+    }
+
 
     /** Paged volume keys: move one page in reading order (the library animates, we move "current"). */
     private fun ca.mpreg.webgpuviewer.viewer.ImageViewerState.animatePageTurnRelative(step: Int) {
@@ -1014,7 +1066,8 @@ class WebGpuReaderView(
                             frame.height,
                             createMipMaps = true,
                             trimColors = trimColors,
-                            trimThreshold = 0.15f
+                            trimThreshold = 0.15f,
+                            backgroundColor = pageBackground
                         )
                         ImagePage.ImageSingle(gpuImage)
                     } finally {
@@ -1049,7 +1102,8 @@ class WebGpuReaderView(
                     h,
                     createMipMaps = true,
                     trimColors = trimColors,
-                    trimThreshold = 0.15f
+                    trimThreshold = 0.15f,
+                    backgroundColor = pageBackground
                 )
             )
         } catch (e: OutOfMemoryError) {
@@ -1090,9 +1144,12 @@ class WebGpuReaderView(
             continuousViewer?.state?.onViewport = null
             continuousViewer?.state?.onPageChange = null
             continuousViewer?.state?.onTap = null
+            continuousViewer?.state?.onLongTap = null
+            continuousViewer?.state?.onPageChange = null
             continuousViewer?.state?.fetchPage = null
         } else {
             pagedViewer?.state?.onTap = null
+            pagedViewer?.state?.onLongTap = null
             pagedViewer?.state?.fetchPage = null
             pagedViewer?.state?.onPageChange = null
         }

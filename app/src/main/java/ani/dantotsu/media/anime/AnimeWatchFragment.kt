@@ -21,15 +21,19 @@ import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
+import androidx.lifecycle.LiveData
 import androidx.lifecycle.lifecycleScope
-import androidx.media3.common.util.UnstableApi
 import androidx.recyclerview.widget.ConcatAdapter
 import androidx.recyclerview.widget.GridLayoutManager
+import ani.dantotsu.ui.adaptive.screenLayout
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import ani.dantotsu.FileUrl
 import ani.dantotsu.R
+import ani.dantotsu.media.MediaSourceScreen
+import ani.dantotsu.media.MediaSourceUi
+import ani.dantotsu.media.setupMediaScrollTop
 import ani.dantotsu.addons.download.DownloadAddonManager
-import ani.dantotsu.databinding.FragmentMediaSourceBinding
 import ani.dantotsu.download.DownloadedType
 import ani.dantotsu.download.DownloadsManager
 import ani.dantotsu.download.DownloadsManager.Companion.compareName
@@ -81,7 +85,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListener {
-    private var _binding: FragmentMediaSourceBinding? = null
+    private var _binding: MediaSourceUi? = null
     private val binding get() = _binding!!
     private val model: MediaDetailsViewModel by activityViewModels()
 
@@ -109,8 +113,12 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View? {
-        _binding = FragmentMediaSourceBinding.inflate(inflater, container, false)
-        return _binding?.root
+        val ui = MediaSourceUi(requireContext())
+        _binding = ui
+        return androidx.compose.ui.platform.ComposeView(requireContext()).apply {
+            setViewCompositionStrategy(androidx.compose.ui.platform.ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent { ani.dantotsu.ui.theme.DantotsuTheme { MediaSourceScreen(ui) } }
+        }
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -124,6 +132,14 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
                 media.selected?.sourceIndex?.let { loadEpisodes(it, true) }
             }
         }
+        setupDownloadReceiver()
+        val gridLayoutManager = setupRecyclerLayout()
+        setupSwipeRefresh()
+        setupScrollTop(gridLayoutManager)
+        observeViewModel()
+    }
+
+    private fun setupDownloadReceiver() {
         val intentFilter = IntentFilter().apply {
             addAction(ACTION_DOWNLOAD_STARTED)
             addAction(ACTION_DOWNLOAD_FINISHED)
@@ -140,16 +156,17 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
             )
             isReceiverRegistered = true
         }
+    }
 
-
+    private fun setupRecyclerLayout(): GridLayoutManager {
         binding.mediaSourceRecycler.updatePadding(bottom = binding.mediaSourceRecycler.paddingBottom + navBarHeight)
         screenWidth = resources.displayMetrics.widthPixels.dp
 
         var maxGridSize = (screenWidth / 100f).roundToInt()
         maxGridSize = max(4, maxGridSize - (maxGridSize % 2))
 
+        val bigScreen = requireContext().screenLayout().isBigScreen
         val gridLayoutManager = GridLayoutManager(requireContext(), maxGridSize)
-
         gridLayoutManager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
             override fun getSpanSize(position: Int): Int {
                 val style = episodeAdapter.getItemViewType(position)
@@ -157,7 +174,8 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
                 return when (position) {
                     0 -> maxGridSize
                     else -> when (style) {
-                        0 -> maxGridSize
+                        // big screens put the episode rows side by side, two to a line
+                        0 -> if (bigScreen) maxGridSize / 2 else maxGridSize
                         1 -> 2
                         2 -> 1
                         else -> maxGridSize
@@ -165,9 +183,16 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
                 }
             }
         }
-
         binding.mediaSourceRecycler.layoutManager = gridLayoutManager
+        return gridLayoutManager
+    }
 
+    /** Reloads the list as a pull to refresh would, with its spinner. */
+    internal fun refreshList() {
+        _binding?.refresh()
+    }
+
+    private fun setupSwipeRefresh() {
         binding.mediaSourceSwipeRefresh.apply {
             val primaryColor = PrefManager.getVal<Int>(PrefName.PrimaryColor)
             setColorSchemeColors(primaryColor)
@@ -177,225 +202,249 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
                     isRefreshing = false
                     return@setOnRefreshListener
                 }
-                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-                    val ctx = context
-                    val offline = (ctx != null && !isOnline(ctx)) || PrefManager.getVal(PrefName.OfflineMode)
-                    val isLocal = model.watchSources?.list?.getOrNull(media.selected!!.sourceIndex)?.name == "Local"
-                    if (!offline && !isLocal) {
-                        launch { model.loadKitsuEpisodes(media, force = true) }
-                        launch { model.loadAnifyEpisodes(media, force = true) }
-                        launch { model.loadFillerEpisodes(media, force = true) }
-                    }
-                    model.loadEpisodes(media, media.selected!!.sourceIndex, invalidate = true)
-                    withContext(Dispatchers.Main) {
-                        _binding?.mediaSourceSwipeRefresh?.isRefreshing = false
-                    }
-                }
+                loadMediaEpisodes(media, force = true)
             }
         }
+    }
 
-        binding.ScrollTop.setOnClickListener {
-            binding.mediaSourceRecycler.scrollToPosition(10)
-            binding.mediaSourceRecycler.smoothScrollToPosition(0)
-        }
-        binding.mediaSourceRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-                super.onScrolled(recyclerView, dx, dy)
-
-                val position = gridLayoutManager.findFirstVisibleItemPosition()
-                if (position > 2) {
-                    binding.ScrollTop.translationY = -(navBarHeight + 12.toPx).toFloat()
-                    binding.ScrollTop.visibility = View.VISIBLE
-                } else {
-                    binding.ScrollTop.visibility = View.GONE
-                }
+    private fun loadMediaEpisodes(media: Media, force: Boolean = false) {
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val ctx = context
+            val offline = (ctx != null && !isOnline(ctx)) || PrefManager.getVal(PrefName.OfflineMode)
+            val isLocal = model.watchSources?.list?.getOrNull(media.selected!!.sourceIndex)?.name == "Local"
+            if (offline && !isLocal && !force) {
+                media.selected!!.sourceIndex = model.watchSources!!.list.lastIndex
+            } else if (!offline && !isLocal) {
+                launch { model.loadKitsuEpisodes(media, force = force) }
+                launch { model.loadAnifyEpisodes(media, force = force) }
+                launch { model.loadFillerEpisodes(media, force = force) }
             }
-        })
-        model.scrolledToTop.observe(viewLifecycleOwner) {
-            if (it) binding.mediaSourceRecycler.scrollToPosition(0)
-        }
-
-        continueEp = model.continueMedia ?: false
-        model.getMedia().observe(viewLifecycleOwner) {
-            if (it != null) {
-                if (this::media.isInitialized) {
-                    if (it.anime != null && it.anime?.episodes == null) {
-                        it.anime?.episodes = media.anime?.episodes
-                    }
-                }
-                media = it
-                media.selected = model.loadSelected(media)
-                if (media.format == "LOCAL") {
-                    val localSourceIndex = AnimeSources.list.indexOfFirst { parser -> parser.name == "Local" }
-                        .takeIf { parserIndex -> parserIndex >= 0 } ?: 0
-                    media.selected!!.sourceIndex = localSourceIndex
-                }
-
-                subscribed =
-                    SubscriptionHelper.getSubscriptions().containsKey(media.id)
-
-                style = media.selected!!.recyclerStyle
-                reverse = media.selected!!.recyclerReversed
-
-                progress = View.GONE
-                binding.mediaInfoProgressBar.visibility = progress
-
-                if (!loaded) {
-                    model.watchSources = if (media.isAdult) HAnimeSources else AnimeSources
-
-                    val offlineMode =
-                        model.watchSources!!.isDownloadedSource(media.selected!!.sourceIndex)
-
-                    headerAdapter = AnimeWatchAdapter(it, this, model.watchSources!!)
-                    headerAdapter.scanlatorSelectionListener = this
-                    episodeAdapter =
-                        EpisodeAdapter(
-                            style ?: PrefManager.getVal(PrefName.AnimeDefaultView),
-                            media,
-                            this,
-                            offlineMode = offlineMode
-                        )
-
-                    binding.mediaSourceRecycler.adapter =
-                        ConcatAdapter(headerAdapter, episodeAdapter)
-
-                    viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-                        val ctx = context
-                        val offline =
-                            (ctx != null && !isOnline(ctx)) || PrefManager.getVal(PrefName.OfflineMode)
-                        val isLocal = model.watchSources!!.list.getOrNull(media.selected!!.sourceIndex)?.name == "Local"
-                        if (offline && !isLocal) {
-                            media.selected!!.sourceIndex = model.watchSources!!.list.lastIndex
-                        } else if (!offline && !isLocal) {
-                            launch { model.loadKitsuEpisodes(media) }
-                            launch { model.loadAnifyEpisodes(media) }
-                            launch { model.loadFillerEpisodes(media) }
-                        }
-                        model.loadEpisodes(media, media.selected!!.sourceIndex)
-                    }
-                    loaded = true
-                } else {
-                    reload()
-                }
-            }
-        }
-        model.getEpisodes().observe(viewLifecycleOwner) { loadedEpisodes ->
-            if (loadedEpisodes != null) {
-                val episodes = loadedEpisodes[media.selected!!.sourceIndex]
-                if (episodes != null) {
-                    val currentSourceName = model.watchSources?.get(media.selected!!.sourceIndex)?.name ?: ""
-                    val isTorrentSource = currentSourceName.equals("Torrent", ignoreCase = true) ||
-                        episodes.values.any { it.extra?.containsKey("torrentHash") == true }
-
-                    val metadataPriority = PrefManager.getVal<Int>(PrefName.EpisodeMetadataSource)
-                    episodes.forEach { (i, episode) ->
-                        val epNum = episode.number
-                        if (!isTorrentSource) {
-                            // 1. Jikan (Lowest for metadata, only source for filler flag)
-                            if (media.anime?.fillerEpisodes != null) {
-                                val fillerEp = media.anime!!.fillerEpisodes!![epNum]
-                                    ?: media.anime!!.fillerEpisodes!!.getEpisode(epNum)
-                                if (fillerEp != null) {
-                                    episode.filler = fillerEp.filler
-                                    episode.date = fillerEp.date ?: episode.date
-                                }
-                            }
-
-                            val applyKitsu = {
-                                if (media.anime?.kitsuEpisodes != null) {
-                                    val kitsuEp = media.anime!!.kitsuEpisodes!![epNum]
-                                        ?: media.anime!!.kitsuEpisodes!!.getEpisode(epNum)
-                                    if (kitsuEp != null) {
-                                        episode.desc = kitsuEp.desc ?: episode.desc
-                                        episode.thumb = kitsuEp.thumb ?: episode.thumb
-                                    }
-                                }
-                            }
-
-                            val applyAniZip = {
-                                if (media.anime?.anifyEpisodes != null) {
-                                    val anifyEp = media.anime!!.anifyEpisodes!![epNum]
-                                        ?: media.anime!!.anifyEpisodes!!.getEpisode(epNum)
-                                    if (anifyEp != null) {
-                                        episode.desc = anifyEp.desc ?: episode.desc
-                                        episode.thumb = anifyEp.thumb ?: episode.thumb
-                                        episode.rating = anifyEp.extra?.get("rating") ?: episode.rating
-                                        val airDate = anifyEp.extra?.get("airDate")
-                                        if (!airDate.isNullOrBlank()) {
-                                            episode.date = airDate.substringBefore("T")
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (metadataPriority == 0) {
-                                applyAniZip()
-                                applyKitsu()
-                            } else {
-                                applyKitsu()
-                                applyAniZip()
-                            }
-
-                            // Title fallback order: AniZip English -> Kitsu -> Jikan/MAL -> "Episode X"
-                            val anifyTitle = cleanTitle((media.anime?.anifyEpisodes?.get(epNum) ?: media.anime?.anifyEpisodes?.getEpisode(epNum))?.title)
-                            val kitsuTitle = cleanTitle((media.anime?.kitsuEpisodes?.get(epNum) ?: media.anime?.kitsuEpisodes?.getEpisode(epNum))?.title)
-                            val jikanTitle = cleanTitle((media.anime?.fillerEpisodes?.get(epNum) ?: media.anime?.fillerEpisodes?.getEpisode(epNum))?.title)
-                            episode.title = anifyTitle ?: kitsuTitle ?: jikanTitle ?: buildFallbackEpisodeTitle(i, episode)
-                        } else {
-                            // For torrent/magnet streams, preserve real file names and file size descriptions
-                            if (episode.title.isNullOrBlank()) {
-                                episode.title = episode.sEpisode?.name ?: buildFallbackEpisodeTitle(i, episode)
-                            }
-                        }
-                    }
-                    media.anime?.episodes = episodes
-                    headerAdapter.options = getScanlators(episodes)
-                    if (headerAdapter.options.size > 1) {
-                        if (media.selected!!.scanlators != null) {
-                            headerAdapter.hiddenScanlators = media.selected!!.scanlators!!.toMutableList()
-                        }
-                    } else {
-                        headerAdapter.hiddenScanlators.clear()
-                    }
-                    updateEpisodes()
-                }
-            }
-        }
-
-        model.getKitsuEpisodes().observe(viewLifecycleOwner) { i ->
-            if (i != null) {
-                media.anime?.kitsuEpisodes = i
-                if (loaded) {
-                    // just re-apply metadata to the episodes we already have; calling
-                    // loadEpisodes here started duplicate extension fetches
-                    model.repostEpisodes()
-                }
-            }
-        }
-
-        model.getFillerEpisodes().observe(viewLifecycleOwner) { i ->
-            if (i != null) {
-                media.anime?.fillerEpisodes = i
-                if (loaded) {
-                    // just re-apply metadata to the episodes we already have; calling
-                    // loadEpisodes here started duplicate extension fetches
-                    model.repostEpisodes()
-                }
-            }
-        }
-        model.getAnifyEpisodes().observe(viewLifecycleOwner) { i ->
-            if (i != null) {
-                media.anime?.anifyEpisodes = i
-                if (loaded) {
-                    // just re-apply metadata to the episodes we already have; calling
-                    // loadEpisodes here started duplicate extension fetches
-                    model.repostEpisodes()
+            model.loadEpisodes(media, media.selected!!.sourceIndex, invalidate = force)
+            if (force) {
+                withContext(Dispatchers.Main) {
+                    _binding?.mediaSourceSwipeRefresh?.isRefreshing = false
                 }
             }
         }
     }
 
-    private fun cleanTitle(value: String?): String? = value?.trim()?.takeIf { it.isNotEmpty() }
+    private fun setupScrollTop(gridLayoutManager: GridLayoutManager) {
+        setupMediaScrollTop(binding, gridLayoutManager, navBarHeight, model.scrolledToTop, viewLifecycleOwner)
+    }
+
+    private fun observeViewModel() {
+        continueEp = model.continueMedia ?: false
+        model.getMedia().observe(viewLifecycleOwner) { initOrReloadMedia(it) }
+        model.getEpisodes().observe(viewLifecycleOwner) { onEpisodesLoaded(it) }
+        observeMetadataUpdate(model.getKitsuEpisodes()) { media.anime?.kitsuEpisodes = it }
+        observeMetadataUpdate(model.getFillerEpisodes()) { media.anime?.fillerEpisodes = it }
+        observeMetadataUpdate(model.getAnifyEpisodes()) { media.anime?.anifyEpisodes = it }
+    }
+
+    private fun <T> observeMetadataUpdate(
+        liveData: LiveData<T>,
+        applyData: (T) -> Unit
+    ) {
+        liveData.observe(viewLifecycleOwner) { data ->
+            if (data != null) {
+                applyData(data)
+                if (loaded) {
+                    val currentEpisodes = model.getEpisodes().value
+                    if (currentEpisodes?.get(media.selected!!.sourceIndex) != null) {
+                        onEpisodesLoaded(currentEpisodes)
+                    } else {
+                        loadEpisodes(media.selected!!.sourceIndex, false)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun initOrReloadMedia(it: Media?) {
+        if (it == null) return
+        val prevMalId = if (this::media.isInitialized) media.idMAL else null
+        if (this::media.isInitialized && it.anime != null) {
+            if (it.anime.episodes == null) {
+                it.anime.episodes = media.anime?.episodes
+            }
+            it.anime.fillerEpisodes = it.anime.fillerEpisodes
+                ?: media.anime?.fillerEpisodes
+                ?: model.getFillerEpisodes().value
+            it.anime.kitsuEpisodes = it.anime.kitsuEpisodes
+                ?: media.anime?.kitsuEpisodes
+                ?: model.getKitsuEpisodes().value
+            it.anime.anifyEpisodes = it.anime.anifyEpisodes
+                ?: media.anime?.anifyEpisodes
+                ?: model.getAnifyEpisodes().value
+        } else if (it.anime != null) {
+            it.anime.fillerEpisodes = it.anime.fillerEpisodes ?: model.getFillerEpisodes().value
+            it.anime.kitsuEpisodes = it.anime.kitsuEpisodes ?: model.getKitsuEpisodes().value
+            it.anime.anifyEpisodes = it.anime.anifyEpisodes ?: model.getAnifyEpisodes().value
+        }
+        media = it
+        media.selected = model.loadSelected(media)
+        if (media.format == "LOCAL") {
+            val localSourceIndex = AnimeSources.list.indexOfFirst { parser -> parser.name == "Local" }
+                .takeIf { parserIndex -> parserIndex >= 0 } ?: 0
+            media.selected!!.sourceIndex = localSourceIndex
+        }
+
+        subscribed = SubscriptionHelper.getSubscriptions().containsKey(media.id)
+        style = media.selected!!.recyclerStyle
+        reverse = media.selected!!.recyclerReversed
+
+        progress = View.GONE
+        binding.progressVisibility = progress
+
+        if (!loaded) {
+            setupInitialMediaAdapters(it)
+            loadMediaEpisodes(media, force = false)
+            loaded = true
+        } else {
+            if (media.idMAL != null && prevMalId == null && model.getFillerEpisodes().value.isNullOrEmpty()) {
+                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                    model.loadFillerEpisodes(media, force = false)
+                }
+            }
+            val currentEpisodes = model.getEpisodes().value
+            if (currentEpisodes?.get(media.selected!!.sourceIndex) != null) {
+                onEpisodesLoaded(currentEpisodes)
+            } else {
+                reload()
+            }
+        }
+    }
+
+    private fun setupInitialMediaAdapters(mediaItem: Media) {
+        model.watchSources = if (mediaItem.isAdult) HAnimeSources else AnimeSources
+        val offlineMode = model.watchSources!!.isDownloadedSource(media.selected!!.sourceIndex)
+
+        headerAdapter = AnimeWatchAdapter(mediaItem, this, model.watchSources!!)
+        headerAdapter.scanlatorSelectionListener = this
+        episodeAdapter = EpisodeAdapter(
+            style ?: PrefManager.getVal(PrefName.AnimeDefaultView),
+            mediaItem,
+            this,
+            offlineMode = offlineMode
+        )
+
+        binding.mediaSourceRecycler.adapter = ConcatAdapter(headerAdapter, episodeAdapter)
+    }
+
+    private fun onEpisodesLoaded(loadedEpisodes: Map<Int, Map<String, Episode>>?) {
+        if (loadedEpisodes == null) return
+        val episodes = loadedEpisodes[media.selected!!.sourceIndex] ?: return
+        media.anime?.let { anime ->
+            if (anime.fillerEpisodes == null) anime.fillerEpisodes = model.getFillerEpisodes().value
+            if (anime.kitsuEpisodes == null) anime.kitsuEpisodes = model.getKitsuEpisodes().value
+            if (anime.anifyEpisodes == null) anime.anifyEpisodes = model.getAnifyEpisodes().value
+        }
+        val currentSourceName = model.watchSources?.get(media.selected!!.sourceIndex)?.name ?: ""
+        val isTorrentSource = currentSourceName.equals("Torrent", ignoreCase = true) ||
+            episodes.values.any { it.extra?.containsKey("torrentHash") == true }
+
+        val metadataPriority = PrefManager.getVal<Int>(PrefName.EpisodeMetadataSource)
+        episodes.forEach { (i, episode) ->
+            enrichEpisode(episode, i, isTorrentSource, metadataPriority)
+        }
+        media.anime?.episodes = episodes.toMutableMap()
+        headerAdapter.options = getScanlators(episodes)
+        if (headerAdapter.options.size > 1) {
+            if (media.selected!!.scanlators != null) {
+                headerAdapter.hiddenScanlators = media.selected!!.scanlators!!.toMutableList()
+            }
+        } else {
+            headerAdapter.hiddenScanlators.clear()
+        }
+        updateEpisodes()
+    }
+
+    private fun enrichEpisode(
+        episode: Episode,
+        indexKey: String,
+        isTorrentSource: Boolean,
+        metadataPriority: Int
+    ) {
+        val epNum = episode.number
+        val sEp = episode.sEpisode
+        if (sEp != null) {
+            val audio = EpisodeAudioHelper.parseSubDub(sEp)
+            if (audio.hasSub) episode.hasSub = true
+            if (audio.hasDub) episode.hasDub = true
+        }
+
+        if (isTorrentSource) {
+            if (episode.title.isNullOrBlank()) {
+                episode.title = sEp?.name ?: buildFallbackEpisodeTitle(indexKey, episode)
+            }
+            return
+        }
+
+        val kitsuEp = lookupServiceEpisode(media.anime?.kitsuEpisodes, epNum)
+        val anifyEp = lookupServiceEpisode(media.anime?.anifyEpisodes, epNum)
+        val fillerEp = lookupServiceEpisode(media.anime?.fillerEpisodes, epNum)
+        val primaryEp = if (metadataPriority == 0) kitsuEp else anifyEp
+        val secondaryEp = if (metadataPriority == 0) anifyEp else kitsuEp
+        val streamingEp = findStreamingEpisode(epNum)
+
+        // Extension metadata takes top priority; external services only fill missing holes.
+        episode.filler = sEp?.fillermark == true || fillerEp?.filler == true
+
+        val extDesc = cleanTitle(sEp?.summary)
+        episode.desc = extDesc
+            ?: cleanTitle(primaryEp?.desc)
+            ?: cleanTitle(secondaryEp?.desc)
+            ?: episode.desc
+
+        val extThumb = sEp?.preview_url?.takeIf { it.isNotBlank() }?.let { FileUrl(it) }
+        episode.thumb = extThumb
+            ?: primaryEp?.thumb
+            ?: secondaryEp?.thumb
+            ?: streamingEp?.thumbnail?.takeIf { it.isNotBlank() }?.let { FileUrl(it) }
+            ?: episode.thumb
+
+        val extDate = sEp?.let { EpisodeAudioHelper.formatUploadDate(it.date_upload) }
+        val primaryDate = primaryEp?.extra?.get("airDate")?.takeIf { it.isNotBlank() }?.substringBefore("T")
+        val secondaryDate = secondaryEp?.extra?.get("airDate")?.takeIf { it.isNotBlank() }?.substringBefore("T")
+        episode.date = extDate
+            ?: primaryDate
+            ?: secondaryDate
+            ?: fillerEp?.date?.takeIf { it.isNotBlank() }
+            ?: episode.date
+
+        episode.rating = anifyEp?.extra?.get("rating")?.takeIf { it.isNotBlank() } ?: episode.rating
+
+        val extTitle = cleanTitle(EpisodeAudioHelper.stripEpisodePrefix(sEp?.name) ?: sEp?.name)
+        episode.title = if (extTitle != null && !EpisodeAudioHelper.isGenericEpisodeTitle(extTitle, epNum)) {
+            extTitle
+        } else {
+            cleanTitle(primaryEp?.title)
+                ?: cleanTitle(secondaryEp?.title)
+                ?: cleanTitle(fillerEp?.title)
+                ?: cleanTitle(streamingEp?.title?.let { MediaNameAdapter.removeEpisodeNumber(it) })
+                ?: extTitle
+                ?: buildFallbackEpisodeTitle(indexKey, episode)
+        }
+    }
+
+    private fun lookupServiceEpisode(map: Map<String, Episode>?, epNum: String): Episode? {
+        if (map == null) return null
+        return map[epNum] ?: map.getEpisode(epNum)
+    }
+
+    private fun findStreamingEpisode(epNum: String): ani.dantotsu.connections.anilist.api.MediaStreamingEpisode? {
+        val list = media.streamingEpisodes ?: return null
+        val target = MediaNameAdapter.findEpisodeNumber(epNum) ?: epNum.toFloatOrNull() ?: return null
+        return list.firstOrNull { se ->
+            val t = se.title ?: return@firstOrNull false
+            val num = MediaNameAdapter.findEpisodeNumber(t)
+            num != null && kotlin.math.abs(num - target) < 0.01f
+        }
+    }
+
+    private fun cleanTitle(value: String?): String? = value?.trim()
+        ?.replace("`", "'")
+        ?.takeIf { it.isNotEmpty() }
     private fun buildFallbackEpisodeTitle(index: String, currentEpisode: Episode): String {
         val parsedNumber = MediaNameAdapter.findEpisodeNumber(currentEpisode.number)
             ?: MediaNameAdapter.findEpisodeNumber(index)
@@ -428,88 +477,129 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
     }
 
     private fun updateEpisodes() {
-        val loadedEpisodes = model.getEpisodes().value
-        if (loadedEpisodes != null) {
-            val episodes = loadedEpisodes[media.selected!!.sourceIndex]
-            if (episodes != null) {
-                val filteredEpisodes = if (headerAdapter.options.size > 1 && headerAdapter.hiddenScanlators.isNotEmpty()) {
-                    episodes.filterNot { (_, episode) ->
-                        (episode.sEpisode?.scanlator ?: "Unknown") in headerAdapter.hiddenScanlators
-                    }
-                } else {
-                    episodes
-                }
-                media.anime?.episodes = filteredEpisodes.toMutableMap()
+        val loadedEpisodes = model.getEpisodes().value ?: return
+        val episodes = loadedEpisodes[media.selected!!.sourceIndex] ?: return
+        val filteredEpisodes = filterHiddenScanlators(episodes)
+        media.anime?.episodes = filteredEpisodes.toMutableMap()
+        model.updateSubDubCounts(filteredEpisodes)
+        setupEpisodePagination(filteredEpisodes)
+        headerAdapter.subscribeButton(true)
+        reload()
+    }
 
-                val total = filteredEpisodes.size
-                val divisions = total.toDouble() / 10
-                start = 0
-                end = null
-                val limit = when {
-                    (divisions < 25) -> 25
-                    (divisions < 50) -> 50
-                    else -> 100
-                }
-                headerAdapter.clearChips()
-                if (total > limit) {
-                    val arr = filteredEpisodes.keys.toTypedArray()
-                    val stored = ceil((total).toDouble() / limit).toInt()
-
-                    val anilistEp = (media.userProgress ?: 0).plus(1)
-                    val appEp = PrefManager.getCustomVal<String?>(
-                        "${media.id}_current_ep", ""
-                    )?.let { MediaNameAdapter.findEpisodeNumber(it)?.toInt() ?: it.toIntOrNull() } ?: 1
-                    val appEpKey = arr.find { key ->
-                        val epObj = filteredEpisodes[key]
-                        MediaNameAdapter.findEpisodeNumber(key)?.toInt() == appEp ||
-                        (epObj?.number != null && MediaNameAdapter.findEpisodeNumber(epObj.number)?.toInt() == appEp)
-                    } ?: arr.getOrNull(appEp - 1)
-                    val appEpHasActiveProgress = appEpKey != null && run {
-                        val cleanNum = MediaNameAdapter.findEpisodeNumber(appEpKey)?.let {
-                            if (it % 1 == 0f) it.toInt().toString() else it.toString()
-                        }
-                        val curr = PrefManager.getNullableCustomVal("${media.id}_${appEpKey}", null, Long::class.java)
-                            ?: cleanNum?.let { PrefManager.getNullableCustomVal("${media.id}_${it}", null, Long::class.java) }
-                        val max = PrefManager.getNullableCustomVal("${media.id}_${appEpKey}_max", null, Long::class.java)
-                            ?: cleanNum?.let { PrefManager.getNullableCustomVal("${media.id}_${it}_max", null, Long::class.java) }
-                        if (curr != null && max != null && max > 0L) {
-                            (curr.toFloat() / max.toFloat()) < PrefManager.getVal<Float>(PrefName.WatchPercentage)
-                        } else false
-                    }
-                    val targetEpNum = if (anilistEp > appEp && !appEpHasActiveProgress) anilistEp.toFloat() else appEp.toFloat()
-
-                    var targetIndex = arr.indexOfFirst { key ->
-                        val epObj = filteredEpisodes[key]
-                        MediaNameAdapter.findEpisodeNumber(key) == targetEpNum ||
-                        (epObj?.number != null && MediaNameAdapter.findEpisodeNumber(epObj.number) == targetEpNum)
-                    }
-                    if (targetIndex == -1) {
-                        val targetIdx = targetEpNum.toInt() - 1
-                        if (targetIdx in arr.indices) {
-                            targetIndex = targetIdx
-                        }
-                    }
-
-                    val targetChip = if (targetIndex >= 0) (targetIndex / limit).coerceIn(0, stored - 1) else 0
-                    val position = if (media.selected!!.chip == 0 && targetChip > 0) {
-                        media.selected!!.chip = targetChip
-                        targetChip
-                    } else {
-                        MathUtils.clamp(media.selected!!.chip, 0, stored - 1)
-                    }
-                    val last = if (position + 1 == stored) total else (limit * (position + 1))
-                    start = limit * (position)
-                    end = last - 1
-                    headerAdapter.updateChips(
-                        limit,
-                        arr,
-                        (1..stored).toList().toTypedArray(),
-                        position
-                    )
-                }
-                headerAdapter.subscribeButton(true)
-                reload()
+    private fun filterHiddenScanlators(episodes: Map<String, Episode>): Map<String, Episode> {
+        return if (headerAdapter.options.size > 1 && headerAdapter.hiddenScanlators.isNotEmpty()) {
+            episodes.filterNot { (_, episode) ->
+                (episode.sEpisode?.scanlator ?: "Unknown") in headerAdapter.hiddenScanlators
             }
+        } else {
+            episodes
+        }
+    }
+
+    private fun setupEpisodePagination(filteredEpisodes: Map<String, Episode>) {
+        val total = filteredEpisodes.size
+        val divisions = total.toDouble() / 10
+        start = 0
+        end = null
+        val limit = when {
+            divisions < 25 -> 25
+            divisions < 50 -> 50
+            else -> 100
+        }
+        headerAdapter.clearChips()
+        if (total > limit) {
+            val arr = filteredEpisodes.keys.toTypedArray()
+            val stored = ceil(total.toDouble() / limit).toInt()
+            val position = calculateSelectedChipPosition(filteredEpisodes, arr, limit, stored)
+            val last = if (position + 1 == stored) total else limit * (position + 1)
+            start = limit * position
+            end = last - 1
+            headerAdapter.updateChips(
+                limit,
+                arr,
+                (1..stored).toList().toTypedArray(),
+                position
+            )
+        }
+    }
+
+    private fun hasActiveProgress(appEpKey: String?): Boolean {
+        if (appEpKey == null) return false
+        val cleanNum = MediaNameAdapter.findEpisodeNumber(appEpKey)?.let {
+            if (it % 1 == 0f) it.toInt().toString() else it.toString()
+        }
+        val curr = PrefManager.getNullableCustomVal("${media.id}_${appEpKey}", null, Long::class.java)
+            ?: cleanNum?.let { PrefManager.getNullableCustomVal("${media.id}_${it}", null, Long::class.java) }
+        val max = PrefManager.getNullableCustomVal("${media.id}_${appEpKey}_max", null, Long::class.java)
+            ?: cleanNum?.let { PrefManager.getNullableCustomVal("${media.id}_${it}_max", null, Long::class.java) }
+        return if (curr != null && max != null && max > 0L) {
+            curr.toFloat() / max.toFloat() < PrefManager.getVal<Float>(PrefName.WatchPercentage)
+        } else false
+    }
+
+    private fun findTargetEpisodeIndex(
+        filteredEpisodes: Map<String, Episode>,
+        arr: Array<String>,
+        targetEpNum: Float
+    ): Int {
+        fun findExact(target: Float): Int = arr.indexOfFirst { key ->
+            val epObj = filteredEpisodes[key]
+            MediaNameAdapter.findEpisodeNumber(key) == target ||
+            (epObj?.number != null && MediaNameAdapter.findEpisodeNumber(epObj.number) == target)
+        }
+
+        var targetIndex = findExact(targetEpNum)
+        if (targetIndex == -1 && targetEpNum > 1f) {
+            targetIndex = findExact(targetEpNum - 1f)
+        }
+        if (targetIndex == -1 && targetEpNum > 1f) {
+            var bestIdx = -1
+            var bestNum = -1f
+            arr.forEachIndexed { idx, key ->
+                val epObj = filteredEpisodes[key]
+                val num = MediaNameAdapter.findEpisodeNumber(epObj?.number ?: key)
+                if (num != null && num <= targetEpNum && num > bestNum) {
+                    bestNum = num
+                    bestIdx = idx
+                }
+            }
+            targetIndex = bestIdx
+        }
+        if (targetIndex == -1) {
+            val targetIdx = targetEpNum.toInt() - 1
+            if (targetIdx in arr.indices) {
+                targetIndex = targetIdx
+            }
+        }
+        return targetIndex
+    }
+
+    private fun calculateSelectedChipPosition(
+        filteredEpisodes: Map<String, Episode>,
+        arr: Array<String>,
+        limit: Int,
+        stored: Int
+    ): Int {
+        val anilistEp = (media.userProgress ?: 0).plus(1)
+        val appEp = PrefManager.getCustomVal<String?>(
+            "${media.id}_current_ep", ""
+        )?.let { MediaNameAdapter.findEpisodeNumber(it)?.toInt() ?: it.toIntOrNull() } ?: 1
+        val appEpKey = arr.find { key ->
+            val epObj = filteredEpisodes[key]
+            MediaNameAdapter.findEpisodeNumber(key)?.toInt() == appEp ||
+            (epObj?.number != null && MediaNameAdapter.findEpisodeNumber(epObj.number)?.toInt() == appEp)
+        } ?: arr.getOrNull(appEp - 1)
+
+        val targetEpNum = if (anilistEp > appEp && !hasActiveProgress(appEpKey)) anilistEp.toFloat() else appEp.toFloat()
+        val targetIndex = findTargetEpisodeIndex(filteredEpisodes, arr, targetEpNum)
+
+        return if (targetIndex >= 0) {
+            val targetChip = (targetIndex / limit).coerceIn(0, stored - 1)
+            media.selected!!.chip = targetChip
+            targetChip
+        } else {
+            MathUtils.clamp(media.selected!!.chip, 0, stored - 1)
         }
     }
 
@@ -519,15 +609,14 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
         val episodes = media.anime?.episodes?.values?.toList()
 
         val progressEpisodeIndex =
-            if(episodeNumber == null){
+            if (episodeNumber == null) {
                 (episodes?.indexOfFirst {
                     MediaNameAdapter.findEpisodeNumber(it.number)?.toInt() == selected
                 } ?: 0) + 1
-            }
-            else{
-                (episodes?.indexOfFirst {
+            } else {
+                episodes?.indexOfFirst {
                     it.number == episodeNumber
-                } ?: 0)
+                } ?: 0
             }
 
         if (progressEpisodeIndex < 0 || n < 1 || episodes == null) return
@@ -631,10 +720,12 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
     private fun setExtensionSettingsUiVisible(show: Boolean) {
         val activity = activity
         if (activity is MediaDetailsActivity && isAdded && !activity.isFinishing) {
+            val showNonCompact = show && !activity.isCompactPlayerActive
             activity.findViewById<AppBarLayout>(R.id.mediaAppBar)?.isVisible = show
             activity.findViewById<ViewPager2>(R.id.mediaViewPager)?.isVisible = show
-            activity.findViewById<CardView>(R.id.mediaCover)?.isVisible = show
-            activity.findViewById<CardView>(R.id.mediaClose)?.isVisible = show
+            activity.findViewById<CardView>(R.id.mediaCover)?.isVisible = showNonCompact
+            activity.findViewById<CardView>(R.id.mediaClose)?.isVisible = showNonCompact
+            activity.findViewById<CardView>(R.id.mediaHome)?.isVisible = showNonCompact
             activity.navBar.isVisible = show
             activity.findViewById<FrameLayout>(R.id.fragmentExtensionsContainer)?.isGone = show
         }
@@ -808,7 +899,6 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
         ) {}
     }
 
-    @OptIn(UnstableApi::class)
     fun onAnimeEpisodeRemoveDownloadClick(i: String) {
         downloadManager.removeDownload(
             DownloadedType(
@@ -982,7 +1072,7 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
                     .slice(start..(end ?: (media.anime!!.episodes!!.size - 1)))
             )
             if (reverse)
-                arr = (arr.reversed() as? ArrayList<Episode>) ?: arr
+                arr = arr.reversed() as? ArrayList<Episode> ?: ArrayList(arr.reversed())
         }
         episodeAdapter.arr = arr
         episodeAdapter.updateType(style ?: PrefManager.getVal(PrefName.AnimeDefaultView))
@@ -1039,7 +1129,7 @@ class AnimeWatchFragment : Fragment(), AnimeWatchAdapter.ScanlatorSelectionListe
     var state: Parcelable? = null
     override fun onResume() {
         super.onResume()
-        binding.mediaInfoProgressBar.visibility = progress
+        binding.progressVisibility = progress
         binding.mediaSourceRecycler.layoutManager?.onRestoreInstanceState(state)
 
         requireActivity().setNavigationTheme()

@@ -1,5 +1,6 @@
 package ani.dantotsu.settings.paging
 
+import ani.dantotsu.settings.animeExtensionDisplayVersion
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.view.animation.LinearInterpolator
@@ -17,7 +18,7 @@ import androidx.paging.cachedIn
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import ani.dantotsu.R
-import ani.dantotsu.databinding.ItemExtensionAllBinding
+import ani.dantotsu.ui.components.ComposeItemHolder
 import ani.dantotsu.others.LanguageMapper
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
@@ -89,35 +90,8 @@ class AnimeExtensionPagingSource(
 ) : PagingSource<Int, AnimeExtension.Available>() {
 
     override suspend fun load(params: LoadParams<Int>): LoadResult<Int, AnimeExtension.Available> {
-        val position = params.key ?: 0
-        val installedExtensions = installedExtensionsFlow.map { it.pkgName }.toSet()
-        val availableExtensions =
-            availableExtensionsFlow.filterNot { it.pkgName in installedExtensions }
-        val query = searchQuery
-        val isNsfwEnabled: Boolean = PrefManager.getVal(PrefName.NSFWExtension)
-
-        val filteredExtensions = if (query.isEmpty()) {
-            availableExtensions
-        } else {
-            availableExtensions.filter { it.name.contains(query, ignoreCase = true) }
-        }
-        val lang: String = PrefManager.getVal(PrefName.LangSort)
-        val langFilter =
-            if (lang != "all") filteredExtensions.filter { it.lang == lang } else filteredExtensions
-        val filternfsw = if (isNsfwEnabled) langFilter else langFilter.filterNot { it.isNsfw }
-        return try {
-            val sublist = filternfsw.subList(
-                fromIndex = position,
-                toIndex = (position + params.loadSize).coerceAtMost(filternfsw.size)
-            )
-            LoadResult.Page(
-                data = sublist,
-                prevKey = if (position == 0) null else position - params.loadSize,
-                nextKey = if (position + params.loadSize >= filternfsw.size) null else position + params.loadSize
-            )
-        } catch (e: Exception) {
-            LoadResult.Error(e)
-        }
+        val installedPkgs = installedExtensionsFlow.map { it.pkgName }.toSet()
+        return ExtensionPagingHelper.filterAndPaginate(availableExtensionsFlow, installedPkgs, searchQuery, params)
     }
 
     override fun getRefreshKey(state: PagingState<Int, AnimeExtension.Available>): Int? {
@@ -126,7 +100,7 @@ class AnimeExtensionPagingSource(
 }
 
 class AnimeExtensionAdapter(private val clickListener: OnAnimeInstallClickListener) :
-    PagingDataAdapter<AnimeExtension.Available, AnimeExtensionAdapter.AnimeExtensionViewHolder>(
+    PagingDataAdapter<AnimeExtension.Available, ComposeItemHolder>(
         DIFF_CALLBACK
     ) {
 
@@ -151,79 +125,24 @@ class AnimeExtensionAdapter(private val clickListener: OnAnimeInstallClickListen
         }
     }
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): AnimeExtensionViewHolder {
-        val binding =
-            ItemExtensionAllBinding.inflate(LayoutInflater.from(parent.context), parent, false)
-        return AnimeExtensionViewHolder(binding)
-    }
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ComposeItemHolder =
+        ComposeItemHolder.create(parent)
 
-    override fun onBindViewHolder(holder: AnimeExtensionViewHolder, position: Int) {
-        val extension = getItem(position)
-        if (extension != null) {
-            if (!skipIcons) {
-                Glide.with(holder.itemView.context)
-                    .load(extension.iconUrl)
-                    .into(holder.extensionIconImageView)
-            }
-            holder.bind(extension)
+    override fun onBindViewHolder(holder: ComposeItemHolder, position: Int) {
+        val extension = getItem(position) ?: return
+        val nsfw = extension.contentWarning.badgeLabel()
+        val lang = LanguageMapper.getLanguageName(extension.lang)
+        val repo = extension.repoName ?: ani.dantotsu.parsers.ExtensionRepoMetaHelper.getRepoBadgeName(extension.repository)
+        val repoBadge = if (repo.isNotBlank()) "@$repo" else ""
+        val displayVersion = animeExtensionDisplayVersion(extension.libVersion, extension.versionName)
+        val versionText = listOf(lang, displayVersion, nsfw, repoBadge).filter { it.isNotBlank() }.joinToString(" ")
+        holder.show {
+            AvailableExtensionRow(
+                key = extension.pkgName + extension.repository, iconUrl = extension.iconUrl, showIcon = !skipIcons,
+                name = extension.name, version = versionText,
+                onInstall = { clickListener.onInstallClick(extension) },
+            )
         }
-    }
-
-    inner class AnimeExtensionViewHolder(private val binding: ItemExtensionAllBinding) :
-        RecyclerView.ViewHolder(binding.root) {
-
-        private val job = Job()
-        private val scope = CoroutineScope(Dispatchers.Main + job)
-
-        init {
-            binding.closeTextView.setOnClickListener {
-                if (bindingAdapterPosition == RecyclerView.NO_POSITION) return@setOnClickListener
-                val extension = getItem(bindingAdapterPosition)
-                if (extension != null) {
-                    clickListener.onInstallClick(extension)
-                    binding.closeTextView.setImageResource(R.drawable.ic_sync)
-                    scope.launch {
-                        while (isActive) {
-                            withContext(Dispatchers.Main) {
-                                binding.closeTextView.animate()
-                                    .rotationBy(360f)
-                                    .setDuration(1000)
-                                    .setInterpolator(LinearInterpolator())
-                                    .start()
-                            }
-                            delay(1000)
-                        }
-                    }
-                }
-            }
-        }
-
-        val extensionIconImageView: ImageView = binding.extensionIconImageView
-
-        fun bind(extension: AnimeExtension.Available) {
-            val nsfw = if (extension.isNsfw) "(18+)" else ""
-            val lang = LanguageMapper.getLanguageName(extension.lang)
-            binding.extensionNameTextView.text = extension.name
-            val majorLib = extension.libVersion.toInt()
-            val displayVersion = if (extension.versionName.startsWith("$majorLib.") || extension.versionName.startsWith("$majorLib")) {
-                extension.versionName
-            } else {
-                "$majorLib.${extension.versionName}"
-            }
-            val repo = extension.repoName ?: ani.dantotsu.parsers.ExtensionRepoMetaHelper.getRepoBadgeName(extension.repository)
-            val repoBadge = if (repo.isNotBlank()) "@$repo" else ""
-            val versionText = listOf(lang, displayVersion, nsfw, repoBadge).filter { it.isNotBlank() }.joinToString(" ")
-            binding.extensionVersionTextView.text = versionText
-        }
-
-        fun clear() {
-            job.cancel() // Cancel the coroutine when the view is recycled
-        }
-    }
-
-    override fun onViewRecycled(holder: AnimeExtensionViewHolder) {
-        super.onViewRecycled(holder)
-        holder.clear()
     }
 }
 

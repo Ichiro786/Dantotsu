@@ -1,6 +1,7 @@
 package ani.dantotsu.connections.anilist
 
 import ani.dantotsu.connections.anilist.Anilist.executeQuery
+import ani.dantotsu.connections.anilist.api.FollowData
 import ani.dantotsu.connections.anilist.api.FuzzyDate
 import ani.dantotsu.connections.anilist.api.Query
 import ani.dantotsu.connections.anilist.api.ToggleLike
@@ -81,6 +82,12 @@ class AnilistMutations {
         """.trimIndent().replace("\n", "").replace("""    """, "").replace(",}", "}")
 
         executeQuery<JsonObject>(query, variables)
+        Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_PROFILE)
+        if (displayAdultContent != null) {
+            Anilist.query.invalidateHomePageCache()
+            Anilist.responseCache.invalidateCategory(AnilistCacheCategory.CATALOG)
+            Anilist.responseCache.invalidateCategory(AnilistCacheCategory.SEARCH)
+        }
     }
 
     suspend fun toggleFav(anime: Boolean = true, id: Int) {
@@ -102,6 +109,10 @@ class AnilistMutations {
         """.trimIndent()
         val variables = if (anime) """{"animeId":"$id"}""" else """{"mangaId":"$id"}"""
         executeQuery<JsonObject>(query, variables)
+        Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_FAVS)
+        Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_LIST)
+        Anilist.responseCache.invalidateMedia(id)
+        Anilist.query.invalidateHomePageCache()
     }
 
     suspend fun toggleFav(type: FavType, id: Int): Boolean {
@@ -124,7 +135,16 @@ class AnilistMutations {
             }
         """.trimIndent()
         val result = executeQuery<JsonObject>(query)
-        return result?.get("errors") == null && result != null
+        val ok = result?.get("errors") == null && result != null
+        if (ok) {
+            Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_FAVS)
+            if (type == FavType.ANIME || type == FavType.MANGA) {
+                Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_LIST)
+                Anilist.responseCache.invalidateMedia(id)
+                Anilist.query.invalidateHomePageCache()
+            }
+        }
+        return ok
     }
 
     enum class FavType {
@@ -146,7 +166,12 @@ class AnilistMutations {
             }
         """.trimIndent()
         val result = executeQuery<JsonObject>(query, variables)
-        return result?.get("errors") == null
+        val ok = result?.get("errors") == null
+        if (ok && result != null) {
+            Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_PROFILE)
+            Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_LIST)
+        }
+        return ok
     }
 
     suspend fun updateCustomLists(
@@ -176,7 +201,12 @@ class AnilistMutations {
         """.trimIndent().replace("\n", "").replace("""    """, "").replace(",}", "}")
 
         val result = executeQuery<JsonObject>(query, variables)
-        return result?.get("errors") == null
+        val ok = result?.get("errors") == null
+        if (ok && result != null) {
+            Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_PROFILE)
+            Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_LIST)
+        }
+        return ok
     }
 
     suspend fun editList(
@@ -257,23 +287,15 @@ class AnilistMutations {
             }
         """.trimIndent()
 
-        val variables = """{"mediaID":$mediaID
-            ${if (private != null) ""","private":$private""" else ""}
-            ${if (priority != null) ""","priority":$priority""" else ""}
-            ${if (hiddenFromStatusLists != null) ""","hiddenFromStatusLists":$hiddenFromStatusLists""" else ""}
-            ${if (progress != null) ""","progress":$progress""" else ""}
-            ${if (progressVolumes != null) ""","progressVolumes":$progressVolumes""" else ""}
-            ${if (score != null) ""","scoreRaw":$score""" else ""}
-            ${if (repeat != null) ""","repeat":$repeat""" else ""}
-            ${if (notes != null) ""","notes":"${notes.replace("\n", "\\n")}"""" else ""}
-            ${if (status != null) ""","status":"$status"""" else ""}
-            ${if (customList != null) ""","customLists":[${customList.joinToString { "\"$it\"" }}]""" else ""}
-            ${if (advancedScores != null) ""","advancedScores":[${advancedScores.joinToString(",")}]""" else ""}
-            }""".replace("\n", "").replace("""    """, "")
-        println(variables)
+        val variables = buildMutationVariables(mediaID, private, priority, hiddenFromStatusLists, progress, progressVolumes, score, repeat, notes, status, customList, advancedScores)
+
+                println(variables)
         executeQuery<JsonObject>(query, variables)
         Anilist.query.invalidateUserStatusCache()
         Anilist.query.invalidateHomePageCache()
+        Anilist.responseCache.invalidateMedia(mediaID)
+        Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_LIST)
+        Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_PROFILE)
     }
 
     suspend fun deleteList(listId: Int) {
@@ -288,34 +310,16 @@ class AnilistMutations {
         executeQuery<JsonObject>(query, variables)
         Anilist.query.invalidateUserStatusCache()
         Anilist.query.invalidateHomePageCache()
+        Anilist.responseCache.invalidateCategory(AnilistCacheCategory.MEDIA_DETAILS)
+        Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_LIST)
+        Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_PROFILE)
     }
 
     suspend fun rateReview(reviewId: Int, rating: String): Query.RateReviewResponse? {
         val query = """
             mutation {
                 RateReview(reviewId: $reviewId, rating: $rating) {
-                    id
-                    mediaId
-                    mediaType
-                    summary
-                    body(asHtml: true)
-                    rating
-                    ratingAmount
-                    userRating
-                    score
-                    private
-                    siteUrl
-                    createdAt
-                    updatedAt
-                    user {
-                        id
-                        name
-                        bannerImage
-                        avatar {
-                            medium
-                            large
-                        }
-                    }
+$REVIEW_GRAPHQL_FIELDS
                 }
             }
         """.trimIndent()
@@ -323,18 +327,55 @@ class AnilistMutations {
     }
 
     suspend fun toggleFollow(id: Int): Query.ToggleFollow? {
-        return executeQuery<Query.ToggleFollow>(
+        val res = executeQuery<Query.ToggleFollow>(
             """
             mutation {
                 ToggleFollow(userId: $id) {
                     id
                     isFollowing
+                    isFollowRequested
                     isFollower
                 }
             }
         """.trimIndent()
         )
+        if (res != null) {
+            Anilist.query.invalidateUserStatusCache()
+        }
+        return res
     }
+
+    private suspend fun executeFollowAction(field: String, userId: Int): FollowData? {
+        val res = executeQuery<Query.FollowActionResponse>(
+            """
+            mutation {
+                result: $field(userId: $userId) {
+                    id
+                    isFollowing
+                    isFollowRequested
+                    isFollower
+                }
+            }
+            """.trimIndent()
+        )
+        val result = res?.data?.result
+        if (result != null) {
+            Anilist.query.invalidateUserStatusCache()
+        }
+        return result
+    }
+
+    suspend fun approveFollowRequest(userId: Int): FollowData? =
+        executeFollowAction("ApproveFollowRequest", userId)
+
+    suspend fun declineFollowRequest(userId: Int): FollowData? =
+        executeFollowAction("DeclineFollowRequest", userId)
+
+    suspend fun cancelFollowRequest(userId: Int): FollowData? =
+        executeFollowAction("CancelFollowRequest", userId)
+
+    suspend fun deleteFollower(userId: Int): FollowData? =
+        executeFollowAction("DeleteFollower", userId)
 
     suspend fun toggleBlock(userId: Int): Boolean {
         val query = """
@@ -669,7 +710,11 @@ class AnilistMutations {
         """.trimIndent()
         val result = executeQuery<JsonObject>(query)
         val errors = result?.get("errors")
-        return errors == null && result != null
+        val ok = errors == null && result != null
+        if (ok) {
+            Anilist.responseCache.invalidateCategory(AnilistCacheCategory.USER_PROFILE)
+        }
+        return ok
     }
 
     suspend fun deleteActivityReply(activityId: Int): Boolean {
@@ -716,4 +761,35 @@ class AnilistMutations {
         }
         return Gson().toJson(sb.toString())
     }
+    private fun buildMutationVariables(
+        mediaID: Int,
+        private: Boolean?,
+        priority: Int?,
+        hiddenFromStatusLists: Boolean?,
+        progress: Int?,
+        progressVolumes: Int?,
+        score: Int?,
+        repeat: Int?,
+        notes: String?,
+        status: String?,
+        customList: List<String>?,
+        advancedScores: List<Double>?
+    ): String {
+        val root = org.json.JSONObject().apply {
+            put("mediaID", mediaID)
+            private?.let { put("private", it) }
+            priority?.let { put("priority", it) }
+            hiddenFromStatusLists?.let { put("hiddenFromStatusLists", it) }
+            progress?.let { put("progress", it) }
+            progressVolumes?.let { put("progressVolumes", it) }
+            score?.let { put("scoreRaw", it) }
+            repeat?.let { put("repeat", it) }
+            notes?.let { put("notes", it) }
+            status?.let { put("status", it) }
+            customList?.let { put("customLists", org.json.JSONArray(it)) }
+            advancedScores?.let { put("advancedScores", org.json.JSONArray(it)) }
+        }
+        return root.toString()
+    }
+
 }

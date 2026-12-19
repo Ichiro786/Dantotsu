@@ -3,8 +3,12 @@ package ani.dantotsu.media.user
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
+import ani.dantotsu.connections.MediaServiceType
 import ani.dantotsu.connections.anilist.Anilist
+import ani.dantotsu.connections.comick.Comick
+import ani.dantotsu.connections.comick.ComickQueries
 import ani.dantotsu.connections.mal.MAL
+import ani.dantotsu.connections.mangabaka.MangaBaka
 import ani.dantotsu.media.Media
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
@@ -16,11 +20,50 @@ class ListViewModel : ViewModel() {
     private val lists = MutableLiveData<MutableMap<String, ArrayList<Media>>>()
     private val unfilteredLists = MutableLiveData<MutableMap<String, ArrayList<Media>>>()
     fun getLists(): LiveData<MutableMap<String, ArrayList<Media>>> = lists
-    suspend fun loadLists(anime: Boolean, userId: Int, sortOrder: String? = null) {
-        val rescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
-        if (rescueMode) {
-            loadListsFromMAL(anime)
-            return
+    suspend fun loadLists(
+        anime: Boolean,
+        userId: Int,
+        sortOrder: String? = null,
+        isNovel: Boolean? = null
+    ) {
+        when (MediaServiceType.current()) {
+            MediaServiceType.MAL -> {
+                loadListsFromMAL(anime, sortOrder)
+                return
+            }
+            MediaServiceType.MANGABAKA -> if (anime) {
+                // MangaBaka has no anime; never fall through to the AniList list.
+                lists.postValue(mutableMapOf())
+                unfilteredLists.postValue(mutableMapOf())
+                return
+            } else {
+                tryWithSuspend {
+                    val raw = MangaBaka.query.getUserLibrary(withLists = true)
+                    val filtered = if (isNovel != null) {
+                        raw.mapValuesTo(mutableMapOf()) { (_, items) ->
+                            items.filter {
+                                it.format.equals("NOVEL", ignoreCase = true) == isNovel
+                            }.toCollection(arrayListOf())
+                        }.filterValues { it.isNotEmpty() }.toMutableMap()
+                    } else {
+                        raw
+                    }
+                    val res = sortLocalLists(filtered, sortOrder)
+                    lists.postValue(res)
+                    unfilteredLists.postValue(res)
+                }
+                return
+            }
+            MediaServiceType.COMICK -> {
+                tryWithSuspend {
+                    val type = if (anime) ComickQueries.ANIME else ComickQueries.MANGA
+                    val res = sortLocalLists(Comick.query.getUserLibrary(type), sortOrder)
+                    lists.postValue(res)
+                    unfilteredLists.postValue(res)
+                }
+                return
+            }
+            MediaServiceType.ANILIST -> Unit
         }
         tryWithSuspend {
             val res = Anilist.query.getMediaLists(anime, userId, sortOrder)
@@ -28,7 +71,24 @@ class ListViewModel : ViewModel() {
             unfilteredLists.postValue(res)
         }
     }
-    private suspend fun loadListsFromMAL(anime: Boolean) {
+
+    private fun sortLocalLists(
+        source: MutableMap<String, ArrayList<Media>>,
+        sortOrder: String?
+    ): MutableMap<String, ArrayList<Media>> {
+        if (sortOrder.isNullOrBlank()) return source
+        return source.mapValuesTo(mutableMapOf()) { (_, items) ->
+            val sorted = when (sortOrder) {
+                "score" -> items.sortedByDescending { it.userScore }
+                "title" -> items.sortedBy { it.userPreferredName.ifBlank { it.name ?: "" }.lowercase() }
+                "updatedAt" -> items.sortedByDescending { it.userUpdatedAt ?: 0L }
+                else -> items
+            }
+            ArrayList(sorted)
+        }
+    }
+
+    private suspend fun loadListsFromMAL(anime: Boolean, sortOrder: String? = null) {
         tryWithSuspend {
             val statuses = if (anime)
                 listOf("watching" to "Watching", "completed" to "Completed", "plan_to_watch" to "Planned",
@@ -62,8 +122,9 @@ class ListViewModel : ViewModel() {
                     result[label] = mediaList
                 }
             }
-            lists.postValue(result)
-            unfilteredLists.postValue(result)
+            val sorted = sortLocalLists(result, sortOrder)
+            lists.postValue(sorted)
+            unfilteredLists.postValue(sorted)
         }
     }
 

@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import ani.dantotsu.ui.components.ComposeItemHolder
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
@@ -18,8 +19,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.viewpager2.widget.ViewPager2
 import com.google.android.material.tabs.TabLayout
 import com.google.android.material.textfield.TextInputLayout
-import ani.dantotsu.settings.extensionprefs.NovelSourcePreferencesFragment
-import ani.dantotsu.parsers.novel.ConfigurableNovelSource
 import ani.dantotsu.util.customAlertDialog
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ItemTouchHelper
@@ -28,7 +27,6 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import ani.dantotsu.R
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
-import ani.dantotsu.databinding.FragmentNovelExtensionsBinding
 import ani.dantotsu.others.LanguageMapper
 import ani.dantotsu.parsers.NovelSources
 import ani.dantotsu.parsers.novel.NovelExtension
@@ -47,63 +45,25 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.util.Locale
 
-class InstalledNovelExtensionsFragment : Fragment(), SearchQueryHandler {
-    private var _binding: FragmentNovelExtensionsBinding? = null
+class InstalledNovelExtensionsFragment : BaseInstalledExtensionsFragment(), SearchQueryHandler {
+    private var _binding: ExtensionListView? = null
     private val binding get() = _binding!!
     private lateinit var extensionsRecyclerView: RecyclerView
     private val skipIcons: Boolean = PrefManager.getVal(PrefName.SkipExtensionIcons)
     private val novelExtensionManager: NovelExtensionManager = Injekt.get()
     private val extensionsAdapter = NovelExtensionsAdapter(
         { ext ->
-            val name = ext.name
-            val changeUIVisibility: (Boolean) -> Unit = { show ->
-                val activity = activity as? ExtensionsActivity
-                if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
-                    activity.findViewById<ViewPager2>(R.id.viewPager).isVisible = show
-                    activity.findViewById<TabLayout>(R.id.tabLayout).isVisible = show
-                    activity.findViewById<TextInputLayout>(R.id.searchView).isVisible = show
-                    activity.findViewById<ImageView>(R.id.languageselect).isVisible = show
-                    activity.findViewById<TextView>(R.id.extensions).text =
-                        if (show) activity.getString(R.string.extensions) else name
-                    activity.findViewById<FrameLayout>(R.id.fragmentExtensionsContainer).isGone = show
-                }
-            }
-
-            when (ext) {
-                is NovelExtension.Installed -> {
-                    val configurable = ext.sources.filterIsInstance<ConfigurableNovelSource>()
-                    val hasPrefMethod = ext.sources.any { src ->
-                        src.javaClass.methods.any { it.name == "setupPreferenceScreen" }
-                    }
-                    if (configurable.isNotEmpty() || hasPrefMethod) {
-                        changeUIVisibility(false)
-                        val fragment = NovelSourcePreferencesFragment().getInstance(ext.pkgName) {
-                            changeUIVisibility(true)
-                        }
-                        parentFragmentManager.beginTransaction()
-                            .setCustomAnimations(R.anim.slide_up, R.anim.slide_down)
-                            .replace(R.id.fragmentExtensionsContainer, fragment)
-                            .addToBackStack(null)
-                            .commit()
-                    } else {
-                        showExtensionInfoDialog(ext)
-                    }
-                }
-                is NovelExtension.JsPlugin -> {
-                    showExtensionInfoDialog(ext)
-                }
-                else -> {}
-            }
+            showExtensionInfoDialog(ext)
         },
         { ext ->
             if (isAdded) {
                 when (ext) {
-                    is NovelExtension.Installed -> {
-                        novelExtensionManager.uninstallExtension(ext.pkgName)
-                        snackString("Extension uninstalled")
-                    }
                     is NovelExtension.JsPlugin -> {
                         novelExtensionManager.uninstallLnReaderPlugin(ext.pkgName)
+                        snackString("Extension uninstalled")
+                    }
+                    is NovelExtension.Tsundoku -> {
+                        novelExtensionManager.tsundokuManager.uninstall(ext.pkgName)
                         snackString("Extension uninstalled")
                     }
                     else -> {}
@@ -112,132 +72,51 @@ class InstalledNovelExtensionsFragment : Fragment(), SearchQueryHandler {
         },
         { ext ->
             if (isAdded) {
-                val context = requireContext()
-                val notificationManager =
-                    context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                when (ext) {
-                    is NovelExtension.Installed -> {
-                        if (ext.hasUpdate) {
-                            novelExtensionManager.updateExtension(ext)
-                                .observeOn(AndroidSchedulers.mainThread())
-                                .subscribe(
-                                    { installStep ->
-                                        val builder = NotificationCompat.Builder(
-                                            context,
-                                            Notifications.CHANNEL_DOWNLOADER_PROGRESS
-                                        )
-                                            .setSmallIcon(R.drawable.ic_round_sync_24)
-                                            .setContentTitle("Updating extension")
-                                            .setContentText("Step: $installStep")
-                                            .setPriority(NotificationCompat.PRIORITY_LOW)
-                                        notificationManager.notify(1, builder.build())
-                                    },
-                                    { error ->
-                                        Injekt.get<CrashlyticsInterface>().logException(error)
-                                        Logger.log(error)
-                                        val builder = NotificationCompat.Builder(
-                                            context,
-                                            Notifications.CHANNEL_DOWNLOADER_ERROR
-                                        )
-                                            .setSmallIcon(R.drawable.ic_round_info_24)
-                                            .setContentTitle("Update failed: ${error.message}")
-                                            .setContentText("Error: ${error.message}")
-                                            .setPriority(NotificationCompat.PRIORITY_HIGH)
-                                        notificationManager.notify(1, builder.build())
-                                        snackString("Update failed: ${error.message}")
-                                    },
-                                    {
-                                        val builder = NotificationCompat.Builder(
-                                            context,
-                                            Notifications.CHANNEL_DOWNLOADER_PROGRESS
-                                        )
-                                            .setSmallIcon(R.drawable.ic_check)
-                                            .setContentTitle("Update complete")
-                                            .setContentText("The extension has been successfully updated.")
-                                            .setPriority(NotificationCompat.PRIORITY_LOW)
-                                        notificationManager.notify(1, builder.build())
-                                        snackString("Extension updated")
-                                    }
-                                )
-                        } else {
-                            snackString("No update available")
-                        }
-                    }
-                    is NovelExtension.JsPlugin -> {
-                        if (ext.hasUpdate) {
-                            lifecycleScope.launch {
-                                val success = novelExtensionManager.updateLnReaderPlugin(ext.pkgName)
-                                if (success) {
-                                    snackString("Extension updated")
-                                } else {
-                                    snackString("Update failed")
-                                }
-                            }
-                        } else {
-                            snackString("No update available")
-                        }
-                    }
-                    else -> snackString("No update available")
-                }
+                if (ext.canUpdate) updateNovels(listOf(ext)) else snackString("No update available")
             }
-        }, skipIcons
+        }, skipIcons, updating
     )
+
+    private val NovelExtension.canUpdate
+        get() = when (this) {
+            is NovelExtension.JsPlugin -> hasUpdate
+            is NovelExtension.Tsundoku -> hasUpdate
+            else -> false
+        }
+
+    /** One after another, each row spinning until its own update ends. */
+    private fun updateNovels(extensions: List<NovelExtension>) {
+        val pending = extensions.filter { it.canUpdate && it.pkgName !in updating }
+        updating.addAll(pending.map { it.pkgName })
+        lifecycleScope.launch {
+            pending.forEach { ext ->
+                val success = when (ext) {
+                    is NovelExtension.JsPlugin -> novelExtensionManager.updateLnReaderPlugin(ext.pkgName)
+                    is NovelExtension.Tsundoku -> novelExtensionManager.tsundokuManager.update(ext.pkgName)
+                    else -> false
+                }
+                updating.remove(ext.pkgName)
+                snackString(if (success) "Extension updated" else "Update failed")
+            }
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        _binding = FragmentNovelExtensionsBinding.inflate(inflater, container, false)
+        _binding = ExtensionListView(requireContext())
 
-        extensionsRecyclerView = binding.allNovelExtensionsRecyclerView
-        extensionsRecyclerView.layoutManager = SafeLinearLayoutManager(requireContext())
-        extensionsRecyclerView.adapter = extensionsAdapter
-
-        val itemTouchHelperCallback = object : ItemTouchHelper.SimpleCallback(
-            ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0
-        ) {
-            override fun onMove(
-                recyclerView: RecyclerView,
-                viewHolder: RecyclerView.ViewHolder,
-                target: RecyclerView.ViewHolder
-            ): Boolean {
-                val fromPosition = viewHolder.absoluteAdapterPosition
-                val toPosition = target.absoluteAdapterPosition
-                val newList = extensionsAdapter.currentList.toMutableList().apply {
-                    add(toPosition, removeAt(fromPosition))
-                }
-                extensionsAdapter.submitList(newList)
-                return true
-            }
-
-            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
-
-            override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
-                super.onSelectedChanged(viewHolder, actionState)
-                if (actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
-                    viewHolder?.itemView?.elevation = 8f
-                    viewHolder?.itemView?.translationZ = 8f
-                }
-            }
-
-            override fun clearView(
-                recyclerView: RecyclerView,
-                viewHolder: RecyclerView.ViewHolder
-            ) {
-                super.clearView(recyclerView, viewHolder)
-                extensionsAdapter.updatePref()
-                viewHolder.itemView.elevation = 0f
-                viewHolder.itemView.translationZ = 0f
-            }
+        extensionsRecyclerView = binding.recycler
+        setupExtensionsRecyclerView(extensionsRecyclerView, extensionsAdapter) {
+            extensionsAdapter.updatePref()
         }
-        ItemTouchHelper(itemTouchHelperCallback).attachToRecyclerView(extensionsRecyclerView)
-
-
         // view lifecycle: a Fragment-scoped collector piled up (and leaked) on every view recreation
         viewLifecycleOwner.lifecycleScope.launch {
             novelExtensionManager.allInstalledExtensionsFlow.collect { extensions ->
                 extensionsAdapter.updateData(sortToNovelSourcesList(extensions))
+                binding.setUpdateAll(extensions.count { it.canUpdate }) { updateNovels(extensions) }
             }
         }
         viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
@@ -260,10 +139,6 @@ class InstalledNovelExtensionsFragment : Fragment(), SearchQueryHandler {
             val msg = buildString {
                 append("Package: ${ext.pkgName}\n")
                 append("Version: ${ext.versionName}\n")
-                if (ext is NovelExtension.Installed) {
-                    ext.repository?.let { append("Repository: $it\n") }
-                    append("Sources: ${ext.sources.size}")
-                }
             }
             setMessage(msg)
             setPosButton(R.string.ok)
@@ -293,8 +168,9 @@ class InstalledNovelExtensionsFragment : Fragment(), SearchQueryHandler {
         private val onSettingsClicked: (NovelExtension) -> Unit,
         private val onUninstallClicked: (NovelExtension) -> Unit,
         private val onUpdateClicked: (NovelExtension) -> Unit,
-        val skipIcons: Boolean
-    ) : ListAdapter<NovelExtension, NovelExtensionsAdapter.ViewHolder>(
+        val skipIcons: Boolean,
+        private val updating: List<String>,
+    ) : ListAdapter<NovelExtension, ComposeItemHolder>(
         DIFF_CALLBACK_INSTALLED
     ) {
 
@@ -309,51 +185,39 @@ class InstalledNovelExtensionsFragment : Fragment(), SearchQueryHandler {
             NovelSources.performReorderNovelSources()
         }
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
-            val view = LayoutInflater.from(parent.context)
-                .inflate(R.layout.item_extension, parent, false)
-            Logger.log("onCreateViewHolder: $view")
-            return ViewHolder(view)
-        }
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ComposeItemHolder =
+            ComposeItemHolder.create(parent)
 
-        override fun onBindViewHolder(holder: ViewHolder, position: Int) {
+        override fun onBindViewHolder(holder: ComposeItemHolder, position: Int) {
             val extension = getItem(position)
-            holder.extensionNameTextView.text = extension.name
-
+            var versionText = ""
+            var iconUrl: String? = null
+            var hasUpdate = false
             when (extension) {
-                is NovelExtension.Installed -> {
-                    val lang = LanguageMapper.getLanguageName(extension.lang)
-                    val repo = extension.repoName ?: extension.repository?.let { ani.dantotsu.parsers.ExtensionRepoMetaHelper.getRepoBadgeName(it) } ?: ani.dantotsu.parsers.ExtensionRepoMetaHelper.getInstalledRepo(extension.pkgName)?.let { ani.dantotsu.parsers.ExtensionRepoMetaHelper.getRepoBadgeName(it) }
-                    val repoBadge = if (!repo.isNullOrBlank()) "@$repo" else ""
-                    holder.extensionVersionTextView.text = listOf(lang, extension.versionName, repoBadge).filter { it.isNotBlank() }.joinToString(" ")
-                    if (!skipIcons) {
-                        holder.extensionIconImageView.setImageDrawable(extension.icon)
-                    }
-                    holder.updateView.isVisible = extension.hasUpdate
-                }
                 is NovelExtension.JsPlugin -> {
                     val lang = LanguageMapper.getLanguageName(extension.plugin.lang)
                     val repo = ani.dantotsu.parsers.ExtensionRepoMetaHelper.getInstalledRepo(extension.pkgName)?.let { ani.dantotsu.parsers.ExtensionRepoMetaHelper.getRepoBadgeName(it) }
                     val repoBadge = if (!repo.isNullOrBlank()) "@$repo" else ""
-                    holder.extensionVersionTextView.text = listOf(lang, extension.versionName, repoBadge).filter { it.isNotBlank() }.joinToString(" ")
-                    if (!skipIcons) {
-                        Glide.with(holder.itemView.context)
-                            .load(extension.iconUrl)
-                            .into(holder.extensionIconImageView)
-                    }
-                    holder.updateView.isVisible = extension.hasUpdate
+                    versionText = listOf(lang, extension.versionName, repoBadge).filter { it.isNotBlank() }.joinToString(" ")
+                    iconUrl = extension.iconUrl
+                    hasUpdate = extension.hasUpdate
+                }
+                is NovelExtension.Tsundoku -> {
+                    val lang = LanguageMapper.getLanguageName(extension.ext.lang)
+                    versionText = listOf(lang, extension.versionName).filter { it.isNotBlank() }.joinToString(" ")
+                    iconUrl = extension.iconUrl
+                    hasUpdate = extension.hasUpdate
                 }
                 else -> {}
             }
-
-            holder.deleteView.setOnClickListener {
-                onUninstallClicked(extension)
-            }
-            holder.updateView.setOnClickListener {
-                onUpdateClicked(extension)
-            }
-            holder.settingsImageView.setOnClickListener {
-                onSettingsClicked(extension)
+            holder.show {
+                InstalledExtensionRow(
+                    name = extension.name, version = versionText, iconUrl = iconUrl, iconDrawable = null,
+                    showIcon = !skipIcons, hasUpdate = hasUpdate,
+                    updating = extension.pkgName in updating,
+                    onUpdate = { onUpdateClicked(extension) }, onDelete = { onUninstallClicked(extension) },
+                    onSettings = { onSettingsClicked(extension) },
+                )
             }
         }
 
@@ -366,16 +230,6 @@ class InstalledNovelExtensionsFragment : Fragment(), SearchQueryHandler {
             }
             if (filteredList != currentList)
                 submitList(filteredList)
-        }
-
-        inner class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
-            val extensionNameTextView: TextView = view.findViewById(R.id.extensionNameTextView)
-            val extensionVersionTextView: TextView =
-                view.findViewById(R.id.extensionVersionTextView)
-            val settingsImageView: ImageView = view.findViewById(R.id.settingsImageView)
-            val extensionIconImageView: ImageView = view.findViewById(R.id.extensionIconImageView)
-            val deleteView: ImageView = view.findViewById(R.id.deleteTextView)
-            val updateView: ImageView = view.findViewById(R.id.updateTextView)
         }
 
         companion object {

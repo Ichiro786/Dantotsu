@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.util
 
+import eu.kanade.tachiyomi.source.legacyLang
 import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
@@ -7,9 +8,6 @@ import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
 import ani.dantotsu.connections.crashlytics.CrashlyticsInterface
 import ani.dantotsu.media.MediaType
-import ani.dantotsu.parsers.NovelInterface
-import ani.dantotsu.parsers.novel.NovelExtension
-import ani.dantotsu.parsers.novel.NovelLoadResult
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.util.Logger
@@ -22,6 +20,10 @@ import eu.kanade.tachiyomi.extension.anime.model.AnimeExtension
 import eu.kanade.tachiyomi.extension.anime.model.AnimeLoadResult
 import eu.kanade.tachiyomi.extension.manga.model.MangaExtension
 import eu.kanade.tachiyomi.extension.manga.model.MangaLoadResult
+import eu.kanade.tachiyomi.extension.model.ExtensionContentWarning
+import eu.kanade.tachiyomi.extension.model.ExtensionLoadError
+import eu.kanade.tachiyomi.extension.model.ExtensionLoadFailureReason
+import eu.kanade.tachiyomi.extension.model.rootSummary
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.MangaSource
 import eu.kanade.tachiyomi.source.SourceFactory
@@ -56,7 +58,8 @@ import java.io.File
 internal object ExtensionLoader {
 
     private fun isNsfwAllowed(context: Context): Boolean {
-        // Read the same preference the "NSFW Extensions" toggle in Settings > Extensions writes.
+        val prefAllowed = PrefManager.getVal(PrefName.NSFWExtension, true)
+        if (!prefAllowed) return false
         return try {
             PrefManager.getVal<Boolean>(PrefName.NSFWExtension)
         } catch (_: Throwable) {
@@ -78,11 +81,15 @@ internal object ExtensionLoader {
     const val MANGA_LIB_VERSION_MIN = 1.2
     const val MANGA_LIB_VERSION_MAX = 2.0
 
-    val PACKAGE_FLAGS = PackageManager.GET_CONFIGURATIONS or
-            PackageManager.GET_META_DATA or
-            @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES or
-            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
-                PackageManager.GET_SIGNING_CERTIFICATES else 0)
+    val PACKAGE_FLAGS = run {
+        var flags = PackageManager.GET_CONFIGURATIONS or
+                PackageManager.GET_META_DATA or
+                @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            flags = flags or PackageManager.GET_SIGNING_CERTIFICATES
+        }
+        flags
+    }
 
     /**
      * Flags used when scanning for extensions to load. Signatures are not needed for loading
@@ -357,41 +364,67 @@ internal object ExtensionLoader {
             deferred.map { it.await() }
         }
     }
-
-    fun loadNovelExtensions(context: Context): List<NovelLoadResult> {
-        val extPkgs = getExtensionInfos(context, MediaType.NOVEL)
-
-        if (extPkgs.isEmpty()) return emptyList()
-
-        // Load each extension concurrently and wait for completion
-        return runBlocking(Dispatchers.IO) {
-            val deferred = extPkgs.map {
-                async { loadNovelExtension(context, it) }
-            }
-            deferred.map { it.await() }
-        }
-    }
-
     /**
      * Attempts to load an extension from the given package name. It checks if the extension
      * contains the required feature flag before trying to load it.
      */
     fun loadAnimeExtensionFromPkgName(context: Context, pkgName: String): AnimeLoadResult {
         val extensionInfo = getExtensionInfoFromPkgName(context, pkgName, MediaType.ANIME)
-            ?: return AnimeLoadResult.Error
+            ?: return AnimeLoadResult.Error(
+                recordLoadFailure(
+                    name = pkgName,
+                    pkgName = pkgName,
+                    versionName = "",
+                    mediaTypeLabel = "Anime",
+                    reason = ExtensionLoadFailureReason.MALFORMED,
+                    message = "Package $pkgName does not expose anime extension metadata",
+                )
+            )
         return loadAnimeExtension(context, extensionInfo)
     }
 
     fun loadMangaExtensionFromPkgName(context: Context, pkgName: String): MangaLoadResult {
         val extensionInfo = getExtensionInfoFromPkgName(context, pkgName, MediaType.MANGA)
-            ?: return MangaLoadResult.Error
+            ?: return MangaLoadResult.Error(
+                recordLoadFailure(
+                    name = pkgName,
+                    pkgName = pkgName,
+                    versionName = "",
+                    mediaTypeLabel = "Manga",
+                    reason = ExtensionLoadFailureReason.MALFORMED,
+                    message = "Package $pkgName does not expose manga extension metadata",
+                )
+            )
         return loadMangaExtension(context, extensionInfo)
     }
-
-    fun loadNovelExtensionFromPkgName(context: Context, pkgName: String): NovelLoadResult {
-        val extensionInfo = getExtensionInfoFromPkgName(context, pkgName, MediaType.NOVEL)
-            ?: return NovelLoadResult.Error(Exception("Extension info not found"))
-        return loadNovelExtension(context, extensionInfo)
+    private fun recordLoadFailure(
+        name: String,
+        pkgName: String,
+        versionName: String,
+        mediaTypeLabel: String,
+        reason: ExtensionLoadFailureReason,
+        message: String,
+        libVersion: Double? = null,
+        throwable: Throwable? = null,
+    ): ExtensionLoadError {
+        val stack = throwable?.stackTraceToString()
+        val detail = "$mediaTypeLabel extension failed [$name / $pkgName v$versionName]: ${reason.label} - $message"
+        if (throwable != null) {
+            Logger.log("$detail\n$stack")
+            try { Injekt.get<CrashlyticsInterface>().logException(throwable) } catch (_: Throwable) {}
+        } else {
+            Logger.log(detail)
+        }
+        return ExtensionLoadError(
+            name = name,
+            pkgName = pkgName,
+            versionName = versionName,
+            libVersion = libVersion,
+            reason = reason,
+            message = message,
+            stackTrace = stack,
+            mediaTypeLabel = mediaTypeLabel,
+        )
     }
 
     /**
@@ -412,66 +445,61 @@ internal object ExtensionLoader {
         val appInfo = (if (extensionInfo.isShared && pkgInfo.applicationInfo?.metaData == null) {
             try {
                 pkgManager.getApplicationInfo(pkgName, PackageManager.GET_META_DATA)
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 pkgInfo.applicationInfo
             }
         } else {
             pkgInfo.applicationInfo
-        }) ?: return AnimeLoadResult.Error
+        }) ?: return AnimeLoadResult.Error(
+            recordLoadFailure(
+                name = pkgName,
+                pkgName = pkgName,
+                versionName = pkgInfo.versionName.orEmpty(),
+                mediaTypeLabel = "Anime",
+                reason = ExtensionLoadFailureReason.MALFORMED,
+                message = "Missing ApplicationInfo for package $pkgName",
+            )
+        )
 
         if (!extensionInfo.isShared) {
             val privateFile = File(getPrivateExtensionDir(context), "$pkgName.$PRIVATE_EXTENSION_EXTENSION")
             appInfo.fixBasePaths(privateFile.absolutePath)
         }
 
-        // yuzono/keiyoushi-built anime extensions use the tachiyomix.* keys
-        val extName = appInfo.metaData?.getString("aniyomix.name")
-            ?: appInfo.metaData?.getString("tachiyomix.name")?.removePrefix("Aniyomi: ")?.removePrefix("Tachiyomi: ")
-            ?: pkgManager.getApplicationLabel(appInfo).toString().substringAfter("Aniyomi: ")
+        val extName = resolveAnimeExtensionName(appInfo, pkgManager)
         val versionName = pkgInfo.versionName
         val versionCode = PackageInfoCompat.getLongVersionCode(pkgInfo)
 
+        fun fail(
+            reason: ExtensionLoadFailureReason,
+            message: String,
+            libVersion: Double? = null,
+            throwable: Throwable? = null,
+        ) = AnimeLoadResult.Error(
+            recordLoadFailure(extName, pkgName, versionName.orEmpty(), "Anime", reason, message, libVersion, throwable)
+        )
+
         if (versionName.isNullOrEmpty()) {
-            Logger.log("Missing versionName for extension $extName")
-            return AnimeLoadResult.Error
+            return fail(ExtensionLoadFailureReason.MALFORMED, "Missing versionName for extension $extName")
         }
 
-        // Validate lib version
-        val rawLib = appInfo.metaData?.get("aniyomix.extensionLib")
-            ?: appInfo.metaData?.get("tachiyomix.extensionLib")
-            ?: appInfo.metaData?.get("tachiyomi.animeextensionLib")
-            ?: appInfo.metaData?.get("aniyomi.animeextensionLib")
-        val libVersion = when (rawLib) {
-            is Number -> rawLib.toDouble().takeUnless { it == 0.0 }
-            is String -> rawLib.toDoubleOrNull()
-            else -> null
-        } ?: run {
-            val parts = versionName.split('.')
-            val major = parts[0].toDoubleOrNull()
-            if (major != null && major >= 10.0) {
-                major
-            } else if (parts.size >= 2) {
-                "${parts[0]}.${parts[1]}".toDoubleOrNull()
-            } else {
-                versionName.toDoubleOrNull()
-            }
-        }
-        val majorLibVersion = libVersion?.toInt()
-        if (libVersion == null || majorLibVersion == null || majorLibVersion < ANIME_LIB_VERSION_MIN || majorLibVersion > ANIME_LIB_VERSION_MAX) {
-            Logger.log(
-                "Lib version is $libVersion, while only versions " +
-                        "$ANIME_LIB_VERSION_MIN to $ANIME_LIB_VERSION_MAX are allowed"
+        val libVersion = validateAnimeLibVersion(appInfo, versionName) ?: return fail(
+            ExtensionLoadFailureReason.UNSUPPORTED_LIB_VERSION,
+            "Supported anime lib versions are $ANIME_LIB_VERSION_MIN..$ANIME_LIB_VERSION_MAX",
+        )
+
+        val contentWarning = resolveExtensionContentWarning(
+            appInfo = appInfo,
+            warningKeys = listOf("aniyomix.contentWarning", "tachiyomix.contentWarning"),
+            legacyNsfwKey = "$ANIME_PACKAGE$XX_METADATA_NSFW"
+        )
+        val isNsfw = contentWarning.isRestricted
+        if (!isNsfwAllowed(context) && isNsfw) {
+            return fail(
+                ExtensionLoadFailureReason.NSFW_RESTRICTED,
+                "Extension is marked ${contentWarning.name} and NSFW extensions are disabled",
+                libVersion,
             )
-            return AnimeLoadResult.Error
-        }
-
-        val loadNsfwSource = isNsfwAllowed(context)
-        val isNsfw = (appInfo.metaData?.getInt("aniyomix.contentWarning", 0) ?: 0) > 0 ||
-            (appInfo.metaData?.getInt("tachiyomix.contentWarning", 0) ?: 0) > 0 ||
-            appInfo.metaData?.getInt("$ANIME_PACKAGE$XX_METADATA_NSFW", 0) == 1
-        if (!loadNsfwSource && isNsfw) {
-            Logger.log("NSFW extension $pkgName not allowed")
-            return AnimeLoadResult.Error
         }
 
         val hasReadme = appInfo.metaData?.getInt("$ANIME_PACKAGE$XX_METADATA_HAS_README", 0) == 1
@@ -481,69 +509,21 @@ internal object ExtensionLoader {
         val classLoader = try {
             ChildFirstPathClassLoader(appInfo.sourceDir, null, context.classLoader)
         } catch (e: Throwable) {
-            Logger.log("Extension load error: $extName")
-            try { Injekt.get<CrashlyticsInterface>().logException(e) } catch (_: Throwable) {}
-            return AnimeLoadResult.Error
+            return fail(ExtensionLoadFailureReason.FAILED, "ClassLoader error: ${e.rootSummary()}", libVersion, e)
         }
 
-        val sourcesString = appInfo.metaData?.getString("$ANIME_PACKAGE$XX_METADATA_SOURCE_CLASS")
-            ?: appInfo.metaData?.getString("tachiyomi.animeextension$XX_METADATA_SOURCE_CLASS")
-            ?: appInfo.metaData?.getString("tachiyomix.animeextension$XX_METADATA_SOURCE_CLASS")
-            ?: appInfo.metaData?.getString("aniyomi.animeextension$XX_METADATA_SOURCE_CLASS")
-            ?: appInfo.metaData?.getString("aniyomix.animeextension$XX_METADATA_SOURCE_CLASS")
-            ?: appInfo.metaData?.getString("tachiyomi.animeextension.class")
-            ?: appInfo.metaData?.getString("tachiyomix.animeextension.class")
-            ?: appInfo.metaData?.getString("aniyomi.animeextension.class")
-            ?: appInfo.metaData?.get("$ANIME_PACKAGE$XX_METADATA_SOURCE_CLASS")?.toString()
-            ?: appInfo.metaData?.get("tachiyomi.animeextension.class")?.toString()
-            ?: appInfo.metaData?.get("tachiyomix.animeextension.class")?.toString()
-            ?: appInfo.metaData?.get("aniyomi.animeextension.class")?.toString()
-            ?: return AnimeLoadResult.Error
-
-        val sources = sourcesString.split(";")
-            .map {
-                val sourceClass = it.trim()
-                if (sourceClass.startsWith(".")) {
-                    pkgInfo.packageName + sourceClass
-                } else {
-                    sourceClass
-                }
-            }
-            .flatMap {
-                try {
-                    when (val obj = Class.forName(it, false, classLoader).getDeclaredConstructor()
-                        .newInstance()) {
-                        is AnimeSource -> listOf(obj)
-                        is AnimeSourceFactory -> obj.createSources()
-                        else -> throw Exception("Unknown source class type! ${obj.javaClass}")
-                    }
-                } catch (e: LinkageError) {
-                    try {
-                        val fallbackClassLoader = dalvik.system.PathClassLoader(appInfo.sourceDir, null, context.classLoader)
-                        when (val obj = Class.forName(it, false, fallbackClassLoader).getDeclaredConstructor()
-                            .newInstance()) {
-                            is AnimeSource -> listOf(obj)
-                            is AnimeSourceFactory -> obj.createSources()
-                            else -> throw Exception("Unknown source class type! ${obj.javaClass}")
-                        }
-                    } catch (e: Throwable) {
-                        Logger.log("Extension load error (fallback): $extName ($it)")
-                        return AnimeLoadResult.Error
-                    }
-                } catch (e: Throwable) {
-                    Logger.log("Extension load error: $extName ($it)")
-                    return AnimeLoadResult.Error
-                }
-            }
-
-        val langs = sources.filterIsInstance<AnimeCatalogueSource>()
-            .map { it.lang }
-            .toSet()
-        val lang = when (langs.size) {
-            0 -> ""
-            1 -> langs.first()
-            else -> "all"
+        val sourcesString = getAnimeSourcesString(appInfo) ?: return fail(
+            ExtensionLoadFailureReason.MALFORMED,
+            "Missing source class metadata in AndroidManifest",
+            libVersion,
+        )
+        val sources = try {
+            loadAnimeSources(context, appInfo, classLoader, pkgName, sourcesString)
+        } catch (e: Throwable) {
+            return fail(ExtensionLoadFailureReason.FAILED, e.rootSummary(), libVersion, e)
         }
+
+        val lang = resolveAnimeLanguage(sources)
 
         val savedRepo = ani.dantotsu.parsers.ExtensionRepoMetaHelper.getInstalledExtensionRepo(pkgName)
         val extension = AnimeExtension.Installed(
@@ -554,6 +534,7 @@ internal object ExtensionLoader {
             libVersion = libVersion,
             lang = lang,
             isNsfw = isNsfw,
+            contentWarning = contentWarning,
             hasReadme = hasReadme,
             hasChangelog = hasChangelog,
             sources = sources,
@@ -566,6 +547,133 @@ internal object ExtensionLoader {
         return AnimeLoadResult.Success(extension)
     }
 
+    private fun resolveAnimeExtensionName(appInfo: ApplicationInfo, pkgManager: PackageManager): String {
+        // yuzono/keiyoushi-built anime extensions use the tachiyomix.* keys
+        return appInfo.metaData?.getString("aniyomix.name")
+            ?: appInfo.metaData?.getString("tachiyomix.name")?.removePrefix("Aniyomi: ")?.removePrefix("Tachiyomi: ")
+            ?: pkgManager.getApplicationLabel(appInfo).toString().substringAfter("Aniyomi: ")
+    }
+
+    private fun resolveExtensionContentWarning(
+        appInfo: ApplicationInfo,
+        warningKeys: List<String>,
+        legacyNsfwKey: String
+    ): ExtensionContentWarning {
+        val meta = appInfo.metaData ?: return ExtensionContentWarning.SAFE
+        val warningKey = warningKeys.firstOrNull { meta.containsKey(it) }
+        if (warningKey != null) {
+            return when (meta.getInt(warningKey, 0)) {
+                1 -> ExtensionContentWarning.MIXED
+                2 -> ExtensionContentWarning.NSFW
+                else -> ExtensionContentWarning.SAFE
+            }
+        }
+        return if (meta.getInt(legacyNsfwKey, 0) == 1) {
+            ExtensionContentWarning.NSFW
+        } else {
+            ExtensionContentWarning.SAFE
+        }
+    }
+
+    private fun validateAnimeLibVersion(appInfo: ApplicationInfo, versionName: String): Double? {
+        val rawLib = appInfo.metaData?.get("aniyomix.extensionLib")
+            ?: appInfo.metaData?.get("tachiyomix.extensionLib")
+            ?: appInfo.metaData?.get("tachiyomi.animeextensionLib")
+            ?: appInfo.metaData?.get("aniyomi.animeextensionLib")
+        val libVersion = when (rawLib) {
+            is Number -> rawLib.toDouble().takeUnless { it == 0.0 }
+            is String -> rawLib.toDoubleOrNull()
+            else -> null
+        } ?: parseAnimeVersionFallback(versionName)
+        val majorLibVersion = libVersion?.toInt()
+        if (libVersion == null || majorLibVersion == null || majorLibVersion < ANIME_LIB_VERSION_MIN || majorLibVersion > ANIME_LIB_VERSION_MAX) {
+            Logger.log(
+                "Lib version is $libVersion, while only versions " +
+                        "$ANIME_LIB_VERSION_MIN to $ANIME_LIB_VERSION_MAX are allowed"
+            )
+            return null
+        }
+        return libVersion
+    }
+
+    private fun parseAnimeVersionFallback(versionName: String): Double? {
+        val parts = versionName.split('.')
+        val major = parts[0].toDoubleOrNull()
+        return if (major != null && major >= 10.0) {
+            major
+        } else if (parts.size >= 2) {
+            "${parts[0]}.${parts[1]}".toDoubleOrNull()
+        } else {
+            versionName.toDoubleOrNull()
+        }
+    }
+
+    private fun getAnimeSourcesString(appInfo: ApplicationInfo): String? {
+        return appInfo.metaData?.getString("$ANIME_PACKAGE$XX_METADATA_SOURCE_CLASS")
+            ?: appInfo.metaData?.getString("tachiyomi.animeextension$XX_METADATA_SOURCE_CLASS")
+            ?: appInfo.metaData?.getString("tachiyomix.animeextension$XX_METADATA_SOURCE_CLASS")
+            ?: appInfo.metaData?.getString("aniyomi.animeextension$XX_METADATA_SOURCE_CLASS")
+            ?: appInfo.metaData?.getString("aniyomix.animeextension$XX_METADATA_SOURCE_CLASS")
+            ?: appInfo.metaData?.getString("tachiyomi.animeextension.class")
+            ?: appInfo.metaData?.getString("tachiyomix.animeextension.class")
+            ?: appInfo.metaData?.getString("aniyomi.animeextension.class")
+            ?: appInfo.metaData?.get("$ANIME_PACKAGE$XX_METADATA_SOURCE_CLASS")?.toString()
+            ?: appInfo.metaData?.get("tachiyomi.animeextension.class")?.toString()
+            ?: appInfo.metaData?.get("tachiyomix.animeextension.class")?.toString()
+            ?: appInfo.metaData?.get("aniyomi.animeextension.class")?.toString()
+    }
+
+    private fun loadAnimeSources(
+        context: Context,
+        appInfo: ApplicationInfo,
+        classLoader: ClassLoader,
+        pkgName: String,
+        sourcesString: String
+    ): List<AnimeSource> {
+        val sources = mutableListOf<AnimeSource>()
+        val classNames = sourcesString.split(";").map {
+            val sourceClass = it.trim()
+            if (sourceClass.startsWith(".")) pkgName + sourceClass else sourceClass
+        }
+        for (className in classNames) {
+            sources.addAll(tryInstantiateAnimeSource(context, appInfo, classLoader, className))
+        }
+        return sources
+    }
+
+    private fun tryInstantiateAnimeSource(
+        context: Context,
+        appInfo: ApplicationInfo,
+        classLoader: ClassLoader,
+        className: String
+    ): List<AnimeSource> {
+        return try {
+            instantiateAnimeSourceFromClassLoader(className, classLoader)
+        } catch (_: LinkageError) {
+            val fallbackClassLoader = dalvik.system.PathClassLoader(appInfo.sourceDir, null, context.classLoader)
+            instantiateAnimeSourceFromClassLoader(className, fallbackClassLoader)
+        }
+    }
+
+    private fun instantiateAnimeSourceFromClassLoader(className: String, classLoader: ClassLoader): List<AnimeSource> {
+        return when (val obj = Class.forName(className, false, classLoader).getDeclaredConstructor().newInstance()) {
+            is AnimeSource -> listOf(obj)
+            is AnimeSourceFactory -> obj.createSources()
+            else -> throw Exception("Unknown source class type! ${obj.javaClass}")
+        }
+    }
+
+    private fun resolveAnimeLanguage(sources: List<AnimeSource>): String {
+        val langs = sources.filterIsInstance<AnimeCatalogueSource>()
+            .map { it.lang }
+            .toSet()
+        return when (langs.size) {
+            0 -> ""
+            1 -> langs.first()
+            else -> "all"
+        }
+    }
+
     private fun loadMangaExtension(
         context: Context,
         extensionInfo: ExtensionInfo
@@ -574,7 +682,16 @@ internal object ExtensionLoader {
         val pkgName = pkgInfo.packageName
         val pkgManager = context.packageManager
 
-        val appInfo = pkgInfo.applicationInfo ?: return MangaLoadResult.Error
+        val appInfo = pkgInfo.applicationInfo ?: return MangaLoadResult.Error(
+            recordLoadFailure(
+                name = pkgName,
+                pkgName = pkgName,
+                versionName = pkgInfo.versionName.orEmpty(),
+                mediaTypeLabel = "Manga",
+                reason = ExtensionLoadFailureReason.MALFORMED,
+                message = "Missing ApplicationInfo for package $pkgName",
+            )
+        )
 
         if (!extensionInfo.isShared) {
             val privateFile = File(getPrivateExtensionDir(context), "$pkgName.$PRIVATE_EXTENSION_EXTENSION")
@@ -586,36 +703,37 @@ internal object ExtensionLoader {
         val versionName = pkgInfo.versionName
         val versionCode = PackageInfoCompat.getLongVersionCode(pkgInfo)
 
+        fun fail(
+            reason: ExtensionLoadFailureReason,
+            message: String,
+            libVersion: Double? = null,
+            throwable: Throwable? = null,
+        ) = MangaLoadResult.Error(
+            recordLoadFailure(extName, pkgName, versionName.orEmpty(), "Manga", reason, message, libVersion, throwable)
+        )
+
         if (versionName.isNullOrEmpty()) {
-            Logger.log("Missing versionName for extension $extName")
-            return MangaLoadResult.Error
+            return fail(ExtensionLoadFailureReason.MALFORMED, "Missing versionName for extension $extName")
         }
 
-        // Validate lib version
-        val rawLib = appInfo.metaData?.get("tachiyomix.extensionLib")
-            ?: appInfo.metaData?.get("tachiyomi.extensionLib")
-            ?: appInfo.metaData?.get("mihon.extensionLib")
-        val libVersion = when (rawLib) {
-            is Number -> rawLib.toDouble().takeUnless { it == 0.0 }
-            is String -> rawLib.toDoubleOrNull()
-            else -> null
-        } ?: run {
-            val parts = versionName.split('.')
-            if (parts.size >= 2) "${parts[0]}.${parts[1]}".toDoubleOrNull() else versionName.toDoubleOrNull()
-        }
-        if (libVersion == null || libVersion < MANGA_LIB_VERSION_MIN || libVersion > (MANGA_LIB_VERSION_MAX + 0.09)) {
-            Logger.log(
-                "Lib version is $libVersion, while only versions " +
-                        "$MANGA_LIB_VERSION_MIN to $MANGA_LIB_VERSION_MAX are allowed"
-            )
-            return MangaLoadResult.Error
-        }
+        val libVersion = validateMangaLibVersion(appInfo, versionName) ?: return fail(
+            ExtensionLoadFailureReason.UNSUPPORTED_LIB_VERSION,
+            "Supported manga lib versions are $MANGA_LIB_VERSION_MIN..$MANGA_LIB_VERSION_MAX",
+        )
 
         val loadNsfwSource = isNsfwAllowed(context)
-        val isNsfw = appInfo.metaData?.getInt("$MANGA_PACKAGE$XX_METADATA_NSFW", 0) == 1
+        val contentWarning = resolveExtensionContentWarning(
+            appInfo = appInfo,
+            warningKeys = listOf("tachiyomix.contentWarning", "mihon.contentWarning"),
+            legacyNsfwKey = "$MANGA_PACKAGE$XX_METADATA_NSFW"
+        )
+        val isNsfw = contentWarning.isRestricted
         if (!loadNsfwSource && isNsfw) {
-            Logger.log("NSFW extension $pkgName not allowed")
-            return MangaLoadResult.Error
+            return fail(
+                ExtensionLoadFailureReason.NSFW_RESTRICTED,
+                "Extension is marked ${contentWarning.name} and NSFW extensions are disabled",
+                libVersion,
+            )
         }
 
         val hasReadme = appInfo.metaData?.getInt("$MANGA_PACKAGE$XX_METADATA_HAS_README", 0) == 1
@@ -625,62 +743,21 @@ internal object ExtensionLoader {
         val classLoader = try {
             ChildFirstPathClassLoader(appInfo.sourceDir, null, context.classLoader)
         } catch (e: Throwable) {
-            Logger.log("Extension load error: $extName")
-            try { Injekt.get<CrashlyticsInterface>().logException(e) } catch (_: Throwable) {}
-            return MangaLoadResult.Error
+            return fail(ExtensionLoadFailureReason.FAILED, "ClassLoader error: ${e.rootSummary()}", libVersion, e)
         }
 
-        val sourcesClassString = appInfo.metaData?.getString("$MANGA_PACKAGE$XX_METADATA_SOURCE_CLASS")
-            ?: appInfo.metaData?.getString("tachiyomi.extension.class")
-            ?: appInfo.metaData?.getString("tachiyomix.extension.class")
-            ?: appInfo.metaData?.get("$MANGA_PACKAGE$XX_METADATA_SOURCE_CLASS")?.toString()
-            ?: return MangaLoadResult.Error
-
-        val sources = sourcesClassString
-            .split(";")
-            .map {
-                val sourceClass = it.trim()
-                if (sourceClass.startsWith(".")) {
-                    pkgInfo.packageName + sourceClass
-                } else {
-                    sourceClass
-                }
-            }
-            .flatMap {
-                try {
-                    when (val obj = Class.forName(it, false, classLoader)
-                        .getDeclaredConstructor().newInstance()) {
-                        is MangaSource -> listOf(obj)
-                        is SourceFactory -> obj.createSources()
-                        else -> throw Exception("Unknown source class type! ${obj.javaClass}")
-                    }
-                } catch (e: LinkageError) {
-                    try {
-                        val fallbackClassLoader = dalvik.system.PathClassLoader(appInfo.sourceDir, null, context.classLoader)
-                        when (val obj = Class.forName(it, false, fallbackClassLoader)
-                            .getDeclaredConstructor().newInstance()) {
-                            is MangaSource -> listOf(obj)
-                            is SourceFactory -> obj.createSources()
-                            else -> throw Exception("Unknown source class type! ${obj.javaClass}")
-                        }
-                    } catch (e: Throwable) {
-                        Logger.log("Extension load error (fallback): $extName ($it)")
-                        return MangaLoadResult.Error
-                    }
-                } catch (e: Throwable) {
-                    Logger.log("Extension load error: $extName ($it)")
-                    return MangaLoadResult.Error
-                }
-            }
-
-        val langs = sources.filterIsInstance<CatalogueSource>()
-            .map { it.lang }
-            .toSet()
-        val lang = when (langs.size) {
-            0 -> ""
-            1 -> langs.first()
-            else -> "all"
+        val sourcesClassString = getMangaSourcesString(appInfo) ?: return fail(
+            ExtensionLoadFailureReason.MALFORMED,
+            "Missing source class metadata in AndroidManifest",
+            libVersion,
+        )
+        val sources = try {
+            loadMangaSources(context, appInfo, classLoader, pkgName, sourcesClassString)
+        } catch (e: Throwable) {
+            return fail(ExtensionLoadFailureReason.FAILED, e.rootSummary(), libVersion, e)
         }
+
+        val lang = resolveMangaLanguage(sources)
 
         val savedRepo = ani.dantotsu.parsers.ExtensionRepoMetaHelper.getInstalledExtensionRepo(pkgName)
         val extension = MangaExtension.Installed(
@@ -691,6 +768,7 @@ internal object ExtensionLoader {
             libVersion = libVersion,
             lang = lang,
             isNsfw = isNsfw,
+            contentWarning = contentWarning,
             hasReadme = hasReadme,
             hasChangelog = hasChangelog,
             sources = sources,
@@ -703,177 +781,134 @@ internal object ExtensionLoader {
         return MangaLoadResult.Success(extension)
     }
 
-    private fun loadNovelExtension(
+    private fun validateMangaLibVersion(appInfo: ApplicationInfo, versionName: String): Double? {
+        val rawLib = appInfo.metaData?.get("tachiyomix.extensionLib")
+            ?: appInfo.metaData?.get("tachiyomi.extensionLib")
+            ?: appInfo.metaData?.get("mihon.extensionLib")
+        val libVersion = when (rawLib) {
+            is Number -> rawLib.toDouble().takeUnless { it == 0.0 }
+            is String -> rawLib.toDoubleOrNull()
+            else -> null
+        } ?: run {
+            val parts = versionName.split('.')
+            if (parts.size >= 2) "${parts[0]}.${parts[1]}".toDoubleOrNull() else versionName.toDoubleOrNull()
+        }
+        if (libVersion == null || libVersion < MANGA_LIB_VERSION_MIN || libVersion > MANGA_LIB_VERSION_MAX + 0.09) {
+            Logger.log(
+                "Lib version is $libVersion, while only versions " +
+                        "$MANGA_LIB_VERSION_MIN to $MANGA_LIB_VERSION_MAX are allowed"
+            )
+            return null
+        }
+        return libVersion
+    }
+
+    private fun getMangaSourcesString(appInfo: ApplicationInfo): String? {
+        return appInfo.metaData?.getString("$MANGA_PACKAGE$XX_METADATA_SOURCE_CLASS")
+            ?: appInfo.metaData?.getString("tachiyomi.extension.class")
+            ?: appInfo.metaData?.getString("tachiyomix.extension.class")
+            ?: appInfo.metaData?.get("$MANGA_PACKAGE$XX_METADATA_SOURCE_CLASS")?.toString()
+    }
+
+    private fun loadMangaSources(
         context: Context,
-        extensionInfo: ExtensionInfo
-    ): NovelLoadResult {
-        val pkgInfo = extensionInfo.packageInfo
-        val pkgName = pkgInfo.packageName
-        val pkgManager = context.packageManager
-
-        val appInfo = pkgInfo.applicationInfo ?: return NovelLoadResult.Error(Exception("ApplicationInfo is null"))
-
-        if (!extensionInfo.isShared) {
-            val privateFile = File(getPrivateExtensionDir(context), "$pkgName.$PRIVATE_EXTENSION_EXTENSION")
-            appInfo.fixBasePaths(privateFile.absolutePath)
+        appInfo: ApplicationInfo,
+        classLoader: ClassLoader,
+        pkgName: String,
+        sourcesClassString: String
+    ): List<MangaSource> {
+        val sources = mutableListOf<MangaSource>()
+        val classNames = sourcesClassString
+            .split(";")
+            .map {
+                val sourceClass = it.trim()
+                if (sourceClass.startsWith(".")) {
+                    pkgName + sourceClass
+                } else {
+                    sourceClass
+                }
+            }
+        for (className in classNames) {
+            sources.addAll(tryInstantiateMangaSource(context, appInfo, classLoader, className))
         }
-
-        val extName =
-            pkgManager.getApplicationLabel(appInfo).toString().substringAfter("Tachiyomi: ")
-        val versionName = pkgInfo.versionName
-        val versionCode = PackageInfoCompat.getLongVersionCode(pkgInfo)
-
-        if (versionName.isNullOrEmpty()) {
-            Logger.log("Missing versionName for extension $extName")
-            return NovelLoadResult.Error(Exception("Missing versionName for extension $extName"))
-        }
-
-        val classLoader = try {
-            dalvik.system.PathClassLoader(appInfo.sourceDir, null, context.classLoader)
-        } catch (_: Throwable) {
-            ChildFirstPathClassLoader(appInfo.sourceDir, null, context.classLoader)
-        }
-
-        val novelInterfaceInstance = try {
-            val rawLabel = appInfo.loadLabel(context.packageManager).toString()
-            val cleanLabel = rawLabel.replace(" ", "").replace("-", "").replace("'", "")
-            val pkgSuffix = pkgName.substringAfterLast('.')
-            val metaDataClass = appInfo.metaData?.getString("dantotsu.novelextension.class")
-                ?: appInfo.metaData?.getString("tachiyomi.novelextension.class")
-
-            val candidateNames = mutableListOf<String>()
-            metaDataClass?.let { candidateNames.add(it) }
-            candidateNames.add("$pkgName.$cleanLabel")
-            candidateNames.add("$pkgName.${cleanLabel.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }}")
-            candidateNames.add("$pkgName.$pkgSuffix")
-            candidateNames.add("$pkgName.${pkgSuffix.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }}")
-            candidateNames.add("ani.dantotsu.extension.novel.$pkgSuffix.$cleanLabel")
-            candidateNames.add("ani.dantotsu.extension.novel.$pkgSuffix.${pkgSuffix.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }}")
-            if (pkgName.contains('.')) {
-                candidateNames.add("${pkgName.substringBeforeLast('.')}.$pkgSuffix.$cleanLabel")
-            }
-
-            var loadedClass: Class<*>? = null
-            for (cand in candidateNames.distinct()) {
-                try {
-                    loadedClass = classLoader.loadClass(cand)
-                    if (loadedClass != null) break
-                } catch (_: ClassNotFoundException) {}
-            }
-            if (loadedClass == null) {
-                Logger.log("No valid novel extension class found for $extName in $pkgName")
-                return NovelLoadResult.Error(ClassNotFoundException("No entry class found for $extName in $pkgName"))
-            }
-
-            val instance = loadedClass.getDeclaredConstructor().newInstance()
-            val parsedInterface = if (instance is NovelInterface) {
-                instance
-            } else {
-                createNovelInterfaceProxy(instance)
-            }
-            if (parsedInterface == null) {
-                Logger.log("Loaded class ${loadedClass.name} does not implement NovelInterface")
-                return NovelLoadResult.Error(ClassCastException("${loadedClass.name} does not implement NovelInterface"))
-            }
-            parsedInterface
-        } catch (e: Throwable) {
-            Logger.log("Extension load error: $extName - ${e.message}")
-            return NovelLoadResult.Error(if (e is Exception) e else Exception(e))
-        }
-
-        val savedRepo = ani.dantotsu.parsers.ExtensionRepoMetaHelper.getInstalledExtensionRepo(pkgName)
-        val extension = NovelExtension.Installed(
-            name = extName,
-            pkgName = pkgName,
-            versionName = versionName,
-            versionCode = versionCode,
-            sources = listOfNotNull(novelInterfaceInstance),
-            isUnofficial = true,
-            icon = context.getApplicationIcon(pkgName),
-            repository = savedRepo?.first,
-            repoName = savedRepo?.second,
-        )
-        return NovelLoadResult.Success(extension)
+        return sources
     }
 
-    private fun createNovelInterfaceProxy(instance: Any): NovelInterface? {
-        if (instance is NovelInterface) return instance
+    private fun tryInstantiateMangaSource(
+        context: Context,
+        appInfo: ApplicationInfo,
+        classLoader: ClassLoader,
+        className: String
+    ): List<MangaSource> {
         return try {
-            val instanceClass = instance.javaClass
-            val hasSearch = instanceClass.methods.any { it.name == "search" }
-            val hasLoadBook = instanceClass.methods.any { it.name == "loadBook" }
-            if (!hasSearch || !hasLoadBook) return null
-
-            object : NovelInterface {
-                @Suppress("UNCHECKED_CAST")
-                override suspend fun search(query: String, client: com.lagradost.nicehttp.Requests): List<ani.dantotsu.parsers.ShowResponse> {
-                    val searchMethod = instanceClass.methods.first { it.name == "search" }
-                    val result = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
-                        searchMethod.invoke(instance, query, client, cont)
-                    }
-                    return (result as? List<*>)?.filterIsInstance<ani.dantotsu.parsers.ShowResponse>() ?: emptyList()
-                }
-
-                @Suppress("UNCHECKED_CAST")
-                override suspend fun loadBook(link: String, extra: Map<String, String>?, client: com.lagradost.nicehttp.Requests): ani.dantotsu.parsers.Book {
-                    val loadMethod = instanceClass.methods.first { it.name == "loadBook" }
-                    val result = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
-                        loadMethod.invoke(instance, link, extra, client, cont)
-                    }
-                    return result as? ani.dantotsu.parsers.Book ?: ani.dantotsu.parsers.Book("", "", "", emptyList())
-                }
-            }
-        } catch (e: Throwable) {
-            Logger.log("Proxy creation error: ${e.message}")
-            null
+            instantiateMangaSourceFromClassLoader(className, classLoader)
+        } catch (_: LinkageError) {
+            val fallbackClassLoader = dalvik.system.PathClassLoader(appInfo.sourceDir, null, context.classLoader)
+            instantiateMangaSourceFromClassLoader(className, fallbackClassLoader)
         }
     }
 
+    private fun instantiateMangaSourceFromClassLoader(className: String, classLoader: ClassLoader): List<MangaSource> {
+        return when (val obj = Class.forName(className, false, classLoader)
+            .getDeclaredConstructor().newInstance()) {
+            is MangaSource -> listOf(obj)
+            is SourceFactory -> obj.createSources()
+            else -> throw Exception("Unknown source class type! ${obj.javaClass}")
+        }
+    }
 
+    private fun resolveMangaLanguage(sources: List<MangaSource>): String {
+        val langs = sources.map { it.legacyLang }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return when (langs.size) {
+            0 -> ""
+            1 -> langs.first()
+            else -> "all"
+        }
+    }
     /**
      * Returns true if the given package is an extension.
      *
      * @param pkgInfo The package info of the application.
      */
     private fun isPackageAnExtension(type: MediaType, pkgInfo: PackageInfo): Boolean {
-        if (type == MediaType.NOVEL) {
-            val meta = pkgInfo.applicationInfo?.metaData
-            val hasFeature = pkgInfo.reqFeatures.orEmpty().any {
-                it.name == "dantotsu.novelextension" || it.name == "ani.dantotsu.novelextension"
-            }
-            if (hasFeature) return true
-            return pkgInfo.packageName.startsWith("ani.dantotsu.extension.novel") ||
-                    pkgInfo.packageName.contains(".extension.novel") ||
-                    meta?.containsKey("dantotsu.novelextension.class") == true
-        }
-        val meta = pkgInfo.applicationInfo?.metaData
-        val hasFeature = pkgInfo.reqFeatures.orEmpty().any {
-            when (type) {
-                MediaType.ANIME -> it.name == ANIME_PACKAGE || it.name == "aniyomi.animeextension" || it.name == "tachiyomi.animeextension" || it.name == "tachiyomix.animeextension" || it.name == "aniyomix.animeextension"
-                MediaType.MANGA -> it.name == MANGA_PACKAGE || it.name == "tachiyomi.extension" || it.name == "tachiyomix.extension" || it.name == "mihon.extension" || it.name == "aniyomi.extension"
-                else -> false
-            }
-        }
-        if (hasFeature) return true
-
         return when (type) {
-            MediaType.ANIME -> pkgInfo.packageName.startsWith("eu.kanade.tachiyomi.animeextension") ||
-                    pkgInfo.packageName.startsWith("aniyomi.animeextension") ||
-                    meta?.containsKey("tachiyomi.animeextension.class") == true ||
-                    meta?.containsKey("tachiyomix.animeextension.class") == true ||
-                    meta?.containsKey("aniyomi.animeextension.class") == true ||
-                    meta?.containsKey("aniyomix.name") == true ||
-                    meta?.containsKey("aniyomix.extensionLib") == true
-            MediaType.MANGA -> pkgInfo.packageName.startsWith("eu.kanade.tachiyomi.extension") ||
-                    pkgInfo.packageName.startsWith("mihon.extension") ||
-                    meta?.containsKey("tachiyomi.extension.class") == true ||
-                    meta?.containsKey("tachiyomix.extension.class") == true ||
-                    meta?.containsKey("tachiyomi.extension") == true
-            else -> false
+            MediaType.NOVEL -> false
+            MediaType.ANIME -> isAnimePackageAnExtension(pkgInfo)
+            MediaType.MANGA -> isMangaPackageAnExtension(pkgInfo)
         }
     }
 
-    private data class ExtensionInfo(
+    private fun isAnimePackageAnExtension(pkgInfo: PackageInfo): Boolean {
+        val meta = pkgInfo.applicationInfo?.metaData
+        val hasFeature = pkgInfo.reqFeatures.orEmpty().any {
+            it.name == ANIME_PACKAGE || it.name == "aniyomi.animeextension" || it.name == "tachiyomi.animeextension" || it.name == "tachiyomix.animeextension" || it.name == "aniyomix.animeextension"
+        }
+        if (hasFeature) return true
+        return pkgInfo.packageName.startsWith("eu.kanade.tachiyomi.animeextension") ||
+                pkgInfo.packageName.startsWith("aniyomi.animeextension") ||
+                meta?.containsKey("tachiyomi.animeextension.class") == true ||
+                meta?.containsKey("tachiyomix.animeextension.class") == true ||
+                meta?.containsKey("aniyomi.animeextension.class") == true ||
+                meta?.containsKey("aniyomix.name") == true ||
+                meta?.containsKey("aniyomix.extensionLib") == true
+    }
+
+    private fun isMangaPackageAnExtension(pkgInfo: PackageInfo): Boolean {
+        val meta = pkgInfo.applicationInfo?.metaData
+        val hasFeature = pkgInfo.reqFeatures.orEmpty().any {
+            it.name == MANGA_PACKAGE || it.name == "tachiyomi.extension" || it.name == "tachiyomix.extension" || it.name == "mihon.extension" || it.name == "aniyomi.extension"
+        }
+        if (hasFeature) return true
+        return pkgInfo.packageName.startsWith("eu.kanade.tachiyomi.extension") ||
+                pkgInfo.packageName.startsWith("mihon.extension") ||
+                meta?.containsKey("tachiyomi.extension.class") == true ||
+                meta?.containsKey("tachiyomix.extension.class") == true ||
+                meta?.containsKey("tachiyomi.extension") == true
+    }
+
+        private data class ExtensionInfo(
         val packageInfo: PackageInfo,
         val isShared: Boolean,
     )

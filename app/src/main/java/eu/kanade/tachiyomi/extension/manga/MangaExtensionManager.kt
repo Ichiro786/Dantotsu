@@ -7,14 +7,18 @@ import ani.dantotsu.snackString
 import ani.dantotsu.util.Logger
 import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.extension.InstallStep
-import eu.kanade.tachiyomi.extension.api.ExtensionGithubApi
+import eu.kanade.tachiyomi.extension.manga.api.MangaExtensionApi
 import eu.kanade.tachiyomi.extension.manga.model.AvailableMangaSources
 import eu.kanade.tachiyomi.extension.manga.model.MangaExtension
 import eu.kanade.tachiyomi.extension.manga.model.MangaLoadResult
+import eu.kanade.tachiyomi.extension.model.ExtensionLoadError
+import eu.kanade.tachiyomi.extension.model.withFailure
+import eu.kanade.tachiyomi.extension.model.withoutPackage
 import eu.kanade.tachiyomi.extension.util.ExtensionInstallReceiver
 import eu.kanade.tachiyomi.extension.util.ExtensionInstaller
 import eu.kanade.tachiyomi.extension.util.ExtensionLoader
 import eu.kanade.tachiyomi.util.preference.plusAssign
+import eu.kanade.tachiyomi.util.system.getApplicationIcon
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -68,7 +72,7 @@ class MangaExtensionManager(
     /**
      * API where all the available extensions can be found.
      */
-    private val api = ExtensionGithubApi()
+    private val api = MangaExtensionApi()
 
     /**
      * The installer which installs, updates and uninstalls the extensions.
@@ -83,18 +87,14 @@ class MangaExtensionManager(
     private var subLanguagesEnabledOnFirstRun = preferences.enabledLanguages().isSet()
 
     fun getAppIconForSource(sourceId: Long): Drawable? {
-        val pkgName =
-            _installedExtensionsFlow.value.find { ext -> ext.sources.any { it.id == sourceId } }?.pkgName
-        if (pkgName != null) {
-            return iconMap[pkgName]
-                ?: try {
-                    // private (.ext) extensions aren't installed packages
-                    context.packageManager.getApplicationIcon(pkgName).also { iconMap[pkgName] = it }
-                } catch (e: android.content.pm.PackageManager.NameNotFoundException) {
-                    null
-                }
-        }
-        return null
+        val extension = _installedExtensionsFlow.value
+            .find { ext -> ext.sources.any { it.id == sourceId } } ?: return null
+        iconMap[extension.pkgName]?.let { return it }
+        val icon = extension.icon
+            ?: context.getApplicationIcon(extension.pkgName)
+            ?: return null
+        iconMap[extension.pkgName] = icon
+        return icon
     }
 
     private val _availableExtensionsFlow = MutableStateFlow(emptyList<MangaExtension.Available>())
@@ -112,6 +112,9 @@ class MangaExtensionManager(
 
     private val _untrustedExtensionsFlow = MutableStateFlow(emptyList<MangaExtension.Untrusted>())
     val untrustedExtensionsFlow = _untrustedExtensionsFlow.asStateFlow()
+
+    private val _failedExtensionsFlow = MutableStateFlow(emptyList<ExtensionLoadError>())
+    val failedExtensionsFlow = _failedExtensionsFlow.asStateFlow()
 
     init {
         scope.launch {
@@ -133,6 +136,10 @@ class MangaExtensionManager(
         _untrustedExtensionsFlow.value = extensions
             .filterIsInstance<MangaLoadResult.Untrusted>()
             .map { it.extension }
+
+        _failedExtensionsFlow.value = extensions
+            .filterIsInstance<MangaLoadResult.Error>()
+            .map { it.error }
 
         isInitialized = true
         _isInitializedFlow.value = true
@@ -313,6 +320,7 @@ class MangaExtensionManager(
      * @param extension The extension to be registered.
      */
     private fun registerNewExtension(extension: MangaExtension.Installed) {
+        _failedExtensionsFlow.value = _failedExtensionsFlow.value.withoutPackage(extension.pkgName)
         _installedExtensionsFlow.update { it + extension }
     }
 
@@ -323,6 +331,7 @@ class MangaExtensionManager(
      * @param extension The extension to be registered.
      */
     private fun registerUpdatedExtension(extension: MangaExtension.Installed) {
+        _failedExtensionsFlow.value = _failedExtensionsFlow.value.withoutPackage(extension.pkgName)
         _installedExtensionsFlow.update { installed ->
             val mutInstalledExtensions = installed.toMutableList()
             val index = mutInstalledExtensions.indexOfFirst { it.pkgName == extension.pkgName }
@@ -344,6 +353,7 @@ class MangaExtensionManager(
     private fun unregisterExtension(pkgName: String) {
         _installedExtensionsFlow.update { installed -> installed.filterNot { it.pkgName == pkgName } }
         _untrustedExtensionsFlow.update { untrusted -> untrusted.filterNot { it.pkgName == pkgName } }
+        _failedExtensionsFlow.value = _failedExtensionsFlow.value.withoutPackage(pkgName)
     }
 
     /**
@@ -363,6 +373,10 @@ class MangaExtensionManager(
 
         override fun onExtensionUntrusted(extension: MangaExtension.Untrusted) {
             _untrustedExtensionsFlow.update { it + extension }
+        }
+
+        override fun onExtensionLoadFailed(error: ExtensionLoadError) {
+            _failedExtensionsFlow.value = _failedExtensionsFlow.value.withFailure(error)
         }
 
         override fun onPackageUninstalled(pkgName: String) {

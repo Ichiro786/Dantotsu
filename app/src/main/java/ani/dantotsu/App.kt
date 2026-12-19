@@ -21,6 +21,8 @@ import ani.dantotsu.parsers.novel.NovelExtensionManager
 import ani.dantotsu.settings.SettingsActivity
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
+import ani.dantotsu.connections.remote.RemoteReceiver
+import ani.dantotsu.ui.tv.FocusHighlight
 import ani.dantotsu.util.FinalExceptionHandler
 import ani.dantotsu.util.Logger
 import com.google.android.material.color.DynamicColors
@@ -34,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import ani.dantotsu.core.metro.GraphProvider
 import ani.dantotsu.di.AppGraph
@@ -72,6 +75,7 @@ class App : Application(), GraphProvider<AppGraph> {
     override fun onCreate() {
         super.onCreate()
         PrefManager.init(this)
+        ani.dantotsu.themes.CustomFontManager.restoreMissingFont(this)
         graph.inject(this)
         Injekt.importModule(interopModule)
 
@@ -79,9 +83,15 @@ class App : Application(), GraphProvider<AppGraph> {
             ani.dantotsu.connections.crashlytics.CrashlyticsFactory.createCrashlytics()
         Injekt.addSingletonFactory<CrashlyticsInterface> { crashlytics }
         crashlytics.initialize(this)
-        Logger.init(this)
+        val isErrorProcess = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P &&
+            getProcessName().endsWith(":error_process")
+        if (!isErrorProcess) {
+            Logger.init(this)
+        }
         Thread.setDefaultUncaughtExceptionHandler(FinalExceptionHandler())
-        Logger.log(Log.WARN, "App: Logging started")
+        if (!isErrorProcess) {
+            Logger.log(Log.WARN, "App: Logging started")
+        }
 
 
         val useMaterialYou: Boolean = PrefManager.getVal(PrefName.UseMaterialYou)
@@ -89,7 +99,31 @@ class App : Application(), GraphProvider<AppGraph> {
             DynamicColors.applyToActivitiesIfAvailable(this)
         }
         registerActivityLifecycleCallbacks(mFTActivityLifecycleCallbacks)
+        FocusHighlight.install(this)
+        RemoteReceiver.install(this)
 
+        setupMemoryLeakTracking()
+        crashlytics.setCrashlyticsCollectionEnabled(!DisabledReports)
+        setupCrashlyticsMetadata(crashlytics)
+        initializeNetwork()
+
+        setupNotificationChannels()
+        if (!LogcatLogger.isInstalled) {
+            LogcatLogger.install(AndroidLogcatLogger(LogPriority.VERBOSE))
+        }
+
+        if (PrefManager.getVal<Int>(PrefName.CommentsEnabled) == 0) {
+            if (BuildConfig.FLAVOR.contains("fdroid")) {
+                PrefManager.setVal(PrefName.CommentsEnabled, 2)
+            } else {
+                PrefManager.setVal(PrefName.CommentsEnabled, 1)
+            }
+        }
+
+        initExtensionsAndBackgroundTasks()
+    }
+
+    private fun setupMemoryLeakTracking() {
         // LeakCanary/Plumber no longer auto-install (see leak_canary_*_auto_install in strings.xml):
         // they only run when the user turned on "Detect Memory Leaks".
         if (PrefManager.getVal<Boolean>(PrefName.TrackMemoryLeaks)) runCatching {
@@ -125,35 +159,21 @@ class App : Application(), GraphProvider<AppGraph> {
             PrefManager.setVal(PrefName.LastLeakSummaryTimestamp, now)
         }
 
-        crashlytics.setCrashlyticsCollectionEnabled(!DisabledReports)
+    }
+
+    private fun setupCrashlyticsMetadata(crashlytics: CrashlyticsInterface) {
         (PrefManager.getVal(PrefName.SharedUserID) as Boolean).let {
             if (!it) return@let
-            val dUsername = PrefManager.getVal(PrefName.DiscordUserName, null as String?)
             val aUsername = PrefManager.getVal(PrefName.AnilistUserName, null as String?)
-            if (dUsername != null) {
-                crashlytics.setCustomKey("dUsername", dUsername)
-            }
             if (aUsername != null) {
                 crashlytics.setCustomKey("aUsername", aUsername)
             }
         }
         crashlytics.setCustomKey("device Info", SettingsActivity.getDeviceInfo())
 
-        initializeNetwork()
+    }
 
-        setupNotificationChannels()
-        if (!LogcatLogger.isInstalled) {
-            LogcatLogger.install(AndroidLogcatLogger(LogPriority.VERBOSE))
-        }
-
-        if (PrefManager.getVal<Int>(PrefName.CommentsEnabled) == 0) {
-            if (BuildConfig.FLAVOR.contains("fdroid")) {
-                PrefManager.setVal(PrefName.CommentsEnabled, 2)
-            } else {
-                PrefManager.setVal(PrefName.CommentsEnabled, 1)
-            }
-        }
-
+    private fun initExtensionsAndBackgroundTasks() {
         val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         applicationScope.launch(Dispatchers.IO) {
             animeExtensionManager = Injekt.get()
@@ -185,13 +205,15 @@ class App : Application(), GraphProvider<AppGraph> {
         }
         applicationScope.launch(Dispatchers.IO) {
             novelExtensionManager = Injekt.get()
+            launch { novelExtensionManager.tsundokuManager.loadInstalled() }
             launch {
-                // Wait for the installed list instead of a fixed delay, so update checks
-                // never run against a not-yet-loaded (empty) list.
-                novelExtensionManager.awaitInitialized()
+                delay(1500)
                 novelExtensionManager.findAvailableExtensions()
             }
-            NovelSources.init(novelExtensionManager.allInstalledExtensionsFlow)
+            NovelSources.init(
+                novelExtensionManager.allInstalledExtensionsFlow,
+                novelExtensionManager.tsundokuManager.sourcesFlow
+            )
         }
         applicationScope.launch(Dispatchers.IO) {
             // Downloads index is loaded here instead of on the main thread at first access
@@ -235,7 +257,6 @@ class App : Application(), GraphProvider<AppGraph> {
             ani.dantotsu.others.AniskipCsvFallback.getInstance(this@App).syncIfNeeded()
         }
     }
-
     private fun setupNotificationChannels() {
         try {
             Notifications.createChannels(this)
@@ -247,7 +268,7 @@ class App : Application(), GraphProvider<AppGraph> {
 
     fun updateDiscordPresence(activity: Activity) {
         val rpcEnabled = PrefManager.getVal(PrefName.rpcEnabled, true)
-        if (!rpcEnabled || Discord.token == null) {
+        if (!rpcEnabled) {
             return
         }
 
@@ -257,7 +278,7 @@ class App : Application(), GraphProvider<AppGraph> {
         }
 
         val activityName = activity.javaClass.simpleName
-        if (activityName == "ExoplayerView" || activityName == "MangaReaderActivity" || activityName == "NovelReaderActivity") {
+        if (activityName == "MpvPlayerActivity" || activityName == "MangaReaderActivity" || activityName == "NovelReaderActivity") {
             // These activities manage their own Discord presence
             return
         }
@@ -271,9 +292,10 @@ class App : Application(), GraphProvider<AppGraph> {
                 details = "Browsing Home"
             }
             activityName == "MediaDetailsActivity" -> {
+                val mediaDetailsActivity = activity as? ani.dantotsu.media.MediaDetailsActivity
+                if (mediaDetailsActivity?.isCompactPlayerActive == true) return
                 details = "Browsing Info"
                 runCatching {
-                    val mediaDetailsActivity = activity as? ani.dantotsu.media.MediaDetailsActivity
                     val media = mediaDetailsActivity?.media
                     if (media != null) {
                         details = if (media.anime != null) "Browsing Anime Info" else "Browsing Manga Info"
@@ -310,7 +332,7 @@ class App : Application(), GraphProvider<AppGraph> {
             largeImage = largeImage,
             buttons = mutableListOf()
         )
-        RPCManager.setPresence(activity, rpcData)
+        RPCManager.setPresence(activity, rpcData, activity)
     }
 
     inner class FTActivityLifecycleCallbacks : ActivityLifecycleCallbacks {
@@ -341,7 +363,7 @@ class App : Application(), GraphProvider<AppGraph> {
         override fun onActivityPaused(p0: Activity) {}
 
         override fun onActivityStopped(p0: Activity) {
-            startedActivityCount--
+            startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
             if (startedActivityCount == 0) {
                 RPCManager.clearPresence(p0)
             }
@@ -352,6 +374,16 @@ class App : Application(), GraphProvider<AppGraph> {
             if (currentActivity === p0) {
                 currentActivity = null
             }
+            if (startedActivityCount <= 0 || (p0 is MainActivity && p0.isFinishing)) {
+                RPCManager.clearPresence(p0)
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN && mFTActivityLifecycleCallbacks.currentActivity == null) {
+            RPCManager.clearPresence(this)
         }
     }
 

@@ -1,43 +1,53 @@
 package ani.dantotsu.settings
 
 import android.app.AlertDialog
-import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
-import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.widget.ArrayAdapter
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.core.view.isVisible
-import androidx.core.view.updateLayoutParams
 import androidx.documentfile.provider.DocumentFile
-import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.lifecycle.lifecycleScope
 import ani.dantotsu.R
 import ani.dantotsu.connections.anilist.Anilist
-import ani.dantotsu.databinding.ActivitySettingsCommonBinding
-import ani.dantotsu.databinding.DialogSetPasswordBinding
-import ani.dantotsu.databinding.DialogUserAgentBinding
+import ani.dantotsu.connections.remote.PhoneRemoteActivity
+import ani.dantotsu.connections.remote.RemoteReceiver
+import ani.dantotsu.connections.remote.RemoteStore
+import ani.dantotsu.util.composeDialogView
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import ani.dantotsu.util.TextBoxState
+import ani.dantotsu.util.textBoxView
 import ani.dantotsu.download.DownloadsManager
 import ani.dantotsu.initActivity
-import ani.dantotsu.navBarHeight
 import ani.dantotsu.others.calc.BiometricPromptUtils
 import ani.dantotsu.restartApp
 import ani.dantotsu.savePrefsToDownloads
+import ani.dantotsu.settings.rows.Section
+import ani.dantotsu.settings.rows.Segment
+import ani.dantotsu.settings.rows.SettingsHost
+import ani.dantotsu.settings.rows.SettingsScreen
+import ani.dantotsu.settings.rows.SettingsScreenActivity
+import ani.dantotsu.settings.rows.actionRow
+import ani.dantotsu.settings.rows.choiceRow
+import ani.dantotsu.settings.rows.segmentedRow
+import ani.dantotsu.settings.rows.switchRow
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.settings.saving.internal.Location
 import ani.dantotsu.settings.saving.internal.PreferenceKeystore
 import ani.dantotsu.settings.saving.internal.PreferencePackager
-import ani.dantotsu.statusBarHeight
-import ani.dantotsu.themes.ThemeManager
 import ani.dantotsu.toast
 import ani.dantotsu.util.LauncherWrapper
 import ani.dantotsu.util.StoragePermissions
 import ani.dantotsu.util.customAlertDialog
-import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -45,18 +55,14 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.util.UUID
 
-class SettingsCommonActivity : AppCompatActivity() {
-    private lateinit var binding: ActivitySettingsCommonBinding
-    private lateinit var launcher: LauncherWrapper
+class SettingsCommonActivity : SettingsScreenActivity() {
+    override val screen get() = CommonScreen
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        ThemeManager(this).applyTheme()
-        initActivity(this)
-        val context = this
-        binding = ActivitySettingsCommonBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-        val openDocumentLauncher =
+    private lateinit var launcher: LauncherWrapper
+    private lateinit var openDocumentLauncher: ActivityResultLauncher<Array<String>>
+
+    override fun onScreenCreate(savedInstanceState: Bundle?) {
+        openDocumentLauncher =
             registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                 if (uri != null) {
                     try {
@@ -100,408 +106,6 @@ class SettingsCommonActivity : AppCompatActivity() {
             }
         val contract = ActivityResultContracts.OpenDocumentTree()
         launcher = LauncherWrapper(this, contract)
-
-        binding.apply {
-            settingsCommonLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                topMargin = statusBarHeight
-                bottomMargin = navBarHeight
-            }
-            commonSettingsBack.setOnClickListener {
-                onBackPressedDispatcher.onBackPressed()
-            }
-            val exDns =
-                listOf(
-                    "None",
-                    "Cloudflare",
-                    "Google",
-                    "AdGuard",
-                    "Quad9",
-                    "AliDNS",
-                    "DNSPod",
-                    "360",
-                    "Quad101",
-                    "Mullvad",
-                    "Controld",
-                    "Njalla",
-                    "Shecan",
-                    "Libre",
-                )
-            settingsExtensionDns.setText(exDns[PrefManager.getVal(PrefName.DohProvider)])
-            settingsExtensionDns.setAdapter(
-                ArrayAdapter(
-                    context,
-                    R.layout.item_dropdown,
-                    exDns,
-                ),
-            )
-            settingsExtensionDns.setOnItemClickListener { _, _, i, _ ->
-                PrefManager.setVal(PrefName.DohProvider, i)
-                settingsExtensionDns.clearFocus()
-                restartApp()
-            }
-
-            val highlightKey = intent.getStringExtra(ani.dantotsu.settings.search.SettingsSearchAdapter.EXTRA_HIGHLIGHT_KEY)
-            settingsRecyclerView.adapter =
-                SettingsAdapter(
-                    arrayListOf(
-                        Settings(
-                            type = 1,
-                            name = getString(R.string.ui_settings),
-                            desc = getString(R.string.ui_settings_desc),
-                            icon = R.drawable.ic_round_auto_awesome_24,
-                            onClick = {
-                                startActivity(
-                                    Intent(
-                                        context,
-                                        UserInterfaceSettingsActivity::class.java,
-                                    ),
-                                )
-                            },
-                            isActivity = true,
-                        ),
-                        Settings(
-                            type = 1,
-                            name = getString(R.string.download_manager_select),
-                            desc = getString(R.string.download_manager_select_desc),
-                            icon = R.drawable.ic_download_24,
-                            onClick = {
-                                val managers = arrayOf("Default", "1DM", "ADM")
-                                customAlertDialog().apply {
-                                    setTitle(getString(R.string.download_manager))
-                                    singleChoiceItems(
-                                        managers,
-                                        PrefManager.getVal(PrefName.DownloadManager),
-                                    ) { count ->
-                                        PrefManager.setVal(PrefName.DownloadManager, count)
-                                    }
-                                    show()
-                                }
-                            },
-                        ),
-                        Settings(
-                            type = 1,
-                            name = "Max Parallel Downloads",
-                            desc = "Concurrent download tasks (0 = Sequential, 1-10 = Concurrent). Note: High concurrency may trigger source rate limits.",
-                            icon = R.drawable.ic_download_24,
-                            onClick = {
-                                val options = arrayOf("0 (Off / Sequential)", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10")
-                                val current = PrefManager.getVal<Int>(PrefName.MaxParallelDownloads).coerceIn(0, 10)
-                                customAlertDialog().apply {
-                                    setTitle("Max Parallel Downloads")
-                                    singleChoiceItems(options, current) { which ->
-                                        PrefManager.setVal(PrefName.MaxParallelDownloads, which)
-                                    }
-                                    show()
-                                }
-                            },
-                        ),
-                        Settings(
-                            type = 2,
-                            name = getString(R.string.download_wifi_only),
-                            desc = getString(R.string.download_wifi_only_desc),
-                            icon = R.drawable.lan_24,
-                            isChecked = PrefManager.getVal(PrefName.DownloadWifiOnly),
-                            switch = { isChecked, _ ->
-                                PrefManager.setVal(PrefName.DownloadWifiOnly, isChecked)
-                            }
-                        ),
-                        Settings(
-                            type = 1,
-                            name = getString(R.string.app_lock),
-                            desc = getString(R.string.app_lock_desc),
-                            icon = R.drawable.ic_round_lock_open_24,
-                            onClick = {
-                                customAlertDialog().apply {
-                                    val view = DialogSetPasswordBinding.inflate(layoutInflater)
-                                    setTitle(R.string.app_lock)
-                                    setCustomView(view.root)
-                                    setPosButton(R.string.ok) {
-                                        if (view.forgotPasswordCheckbox.isChecked) {
-                                            PrefManager.setVal(PrefName.OverridePassword, true)
-                                        }
-                                        val password = view.passwordInput.text.toString()
-                                        val confirmPassword = view.confirmPasswordInput.text.toString()
-                                        if (password == confirmPassword && password.isNotEmpty()) {
-                                            PrefManager.setVal(PrefName.AppPassword, password)
-                                            if (view.biometricCheckbox.isChecked) {
-                                                val canBiometricPrompt =
-                                                    BiometricManager
-                                                        .from(applicationContext)
-                                                        .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
-                                                        BiometricManager.BIOMETRIC_SUCCESS
-
-                                                if (canBiometricPrompt) {
-                                                    val biometricPrompt =
-                                                        BiometricPromptUtils.createBiometricPrompt(this@SettingsCommonActivity) { _ ->
-                                                            val token = UUID.randomUUID().toString()
-                                                            PrefManager.setVal(
-                                                                PrefName.BiometricToken,
-                                                                token,
-                                                            )
-                                                            toast(R.string.success)
-                                                        }
-                                                    val promptInfo =
-                                                        BiometricPromptUtils.createPromptInfo(this@SettingsCommonActivity)
-                                                    biometricPrompt.authenticate(promptInfo)
-                                                }
-                                            } else {
-                                                PrefManager.setVal(PrefName.BiometricToken, "")
-                                                toast(R.string.success)
-                                            }
-                                        } else {
-                                            toast(R.string.password_mismatch)
-                                        }
-                                    }
-                                    setNegButton(R.string.cancel)
-                                    setNeutralButton(R.string.remove) {
-                                        PrefManager.setVal(PrefName.AppPassword, "")
-                                        PrefManager.setVal(PrefName.BiometricToken, "")
-                                        PrefManager.setVal(PrefName.OverridePassword, false)
-                                        toast(R.string.success)
-                                    }
-                                    setOnShowListener {
-                                        view.passwordInput.requestFocus()
-                                        val canAuthenticate =
-                                            BiometricManager.from(applicationContext).canAuthenticate(
-                                                BiometricManager.Authenticators.BIOMETRIC_WEAK,
-                                            ) == BiometricManager.BIOMETRIC_SUCCESS
-                                        view.biometricCheckbox.isVisible = canAuthenticate
-                                        view.biometricCheckbox.isChecked =
-                                            PrefManager.getVal(PrefName.BiometricToken, "").isNotEmpty()
-                                        view.forgotPasswordCheckbox.isChecked =
-                                            PrefManager.getVal(PrefName.OverridePassword)
-                                    }
-                                    show()
-                                }
-                            },
-                        ),
-                        Settings(
-                            type = 1,
-                            name = getString(R.string.label_data_storage),
-                            desc = getString(R.string.label_data_storage_desc),
-                            icon = R.drawable.ic_round_folder_24,
-                            onClick = {
-                                startActivity(Intent(context, ani.dantotsu.settings.data.SettingsDataActivity::class.java))
-                            },
-                            isActivity = true
-                        ),
-                        Settings(
-                            type = 1,
-                            name = getString(R.string.backup_restore),
-                            desc = getString(R.string.backup_restore_desc),
-                            icon = R.drawable.backup_restore,
-                            onClick = {
-                                StoragePermissions.downloadsPermission(context)
-                                val filteredLocations = Location.entries.filter { it.exportable }
-                                val selectedArray = BooleanArray(filteredLocations.size) { false }
-                                context.customAlertDialog().apply {
-                                    setTitle(R.string.backup_restore)
-                                    multiChoiceItems(
-                                        filteredLocations.map { it.name }.toTypedArray(),
-                                        selectedArray,
-                                    ) { updatedSelection ->
-                                        for (i in updatedSelection.indices) {
-                                            selectedArray[i] = updatedSelection[i]
-                                        }
-                                    }
-                                    setPosButton(R.string.button_restore) {
-                                        openDocumentLauncher.launch(arrayOf("*/*"))
-                                    }
-                                    setNegButton(R.string.button_backup) {
-                                        if (!selectedArray.contains(true)) {
-                                            toast(R.string.no_location_selected)
-                                            return@setNegButton
-                                        }
-                                        val selected =
-                                            filteredLocations.filterIndexed { index, _ -> selectedArray[index] }
-                                        if (selected.contains(Location.Protected)) {
-                                            passwordAlertDialog(true) { password ->
-                                                if (password != null) {
-                                                    savePrefsToDownloads(
-                                                        "DantotsuSettings",
-                                                        PrefManager.exportAllPrefs(selected),
-                                                        context,
-                                                        password,
-                                                    )
-                                                } else {
-                                                    toast(R.string.password_cannot_be_empty)
-                                                }
-                                            }
-                                        } else {
-                                            savePrefsToDownloads(
-                                                "DantotsuSettings",
-                                                PrefManager.exportAllPrefs(selected),
-                                                context,
-                                                null,
-                                            )
-                                        }
-                                    }
-                                    setNeutralButton(R.string.cancel) {}
-                                    show()
-                                }
-                            },
-                        ),
-                        Settings(
-                            type = 1,
-                            name = getString(R.string.change_download_location),
-                            desc = getString(R.string.change_download_location_desc),
-                            icon = R.drawable.ic_round_source_24,
-                            onClick = {
-                                context.customAlertDialog().apply {
-                                    setTitle(R.string.change_download_location)
-                                    setMessage(R.string.download_location_msg)
-                                    setPosButton(R.string.ok) {
-                                        val oldUri = PrefManager.getVal<String>(PrefName.DownloadsDir)
-                                        launcher.registerForCallback { success ->
-                                            if (success) {
-                                                toast(getString(R.string.please_wait))
-                                                val newUri =
-                                                    PrefManager.getVal<String>(PrefName.DownloadsDir)
-                                                lifecycleScope.launch(Dispatchers.IO) {
-                                                    Injekt.get<DownloadsManager>().moveDownloadsDir(
-                                                        context,
-                                                        Uri.parse(oldUri),
-                                                        Uri.parse(newUri),
-                                                    ) { finished, message ->
-                                                        if (finished) {
-                                                            toast(getString(R.string.success))
-                                                        } else {
-                                                            toast(message)
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                toast(getString(R.string.error))
-                                            }
-                                        }
-                                        launcher.launch()
-                                    }
-                                    setNegButton(R.string.cancel)
-                                    show()
-                                }
-                            },
-                        ),
-                        Settings(
-                            type = 1,
-                            name = getString(R.string.rebuild_download_index),
-                            desc = getString(R.string.rebuild_download_index_desc),
-                            icon = R.drawable.ic_download_24,
-                            onClick = {
-                                context.customAlertDialog().apply {
-                                    setTitle(R.string.rebuild_download_index)
-                                    setMessage(R.string.rebuild_download_index_msg)
-                                    setPosButton(R.string.ok) {
-                                        toast(getString(R.string.please_wait))
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            val recovered = Injekt.get<DownloadsManager>()
-                                                .rebuildIndexFromDisk()
-                                            withContext(Dispatchers.Main) {
-                                                toast(
-                                                    getString(
-                                                        R.string.rebuild_download_index_done,
-                                                        recovered,
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    }
-                                    setNegButton(R.string.cancel)
-                                    show()
-                                }
-                            },
-                        ),
-                        Settings(
-                            type = 2,
-                            name = getString(R.string.always_continue_content),
-                            desc = getString(R.string.always_continue_content_desc),
-                            icon = R.drawable.ic_round_delete_24,
-                            isChecked = PrefManager.getVal(PrefName.ContinueMedia),
-                            switch = { isChecked, _ ->
-                                PrefManager.setVal(PrefName.ContinueMedia, isChecked)
-                            },
-                        ),
-                        Settings(
-                            type = 2,
-                            name = getString(R.string.hide_private),
-                            desc = getString(R.string.hide_private_desc),
-                            icon = R.drawable.ic_round_remove_red_eye_24,
-                            isChecked = PrefManager.getVal(PrefName.HidePrivate),
-                            switch = { isChecked, _ ->
-                                PrefManager.setVal(PrefName.HidePrivate, isChecked)
-                                restartApp()
-                            },
-                        ),
-                        Settings(
-                            type = 2,
-                            name = getString(R.string.search_source_list),
-                            desc = getString(R.string.search_source_list_desc),
-                            icon = R.drawable.ic_round_search_sources_24,
-                            isChecked = PrefManager.getVal(PrefName.SearchSources),
-                            switch = { isChecked, _ ->
-                                PrefManager.setVal(PrefName.SearchSources, isChecked)
-                            },
-                        ),
-                        Settings(
-                            type = 2,
-                            name = getString(R.string.recentlyListOnly),
-                            desc = getString(R.string.recentlyListOnly_desc),
-                            icon = R.drawable.ic_round_new_releases_24,
-                            isChecked = PrefManager.getVal(PrefName.RecentlyListOnly),
-                            switch = { isChecked, _ ->
-                                PrefManager.setVal(PrefName.RecentlyListOnly, isChecked)
-                            },
-                        ),
-                        Settings(
-                            type = 2,
-                            name = getString(R.string.adult_only_content),
-                            desc = getString(R.string.adult_only_content_desc),
-                            icon = R.drawable.ic_round_nsfw_24,
-                            isChecked = PrefManager.getVal(PrefName.AdultOnly),
-                            switch = { isChecked, _ ->
-                                PrefManager.setVal(PrefName.AdultOnly, isChecked)
-                                restartApp()
-                            },
-                            isVisible = Anilist.adult,
-                        ),
-                    ),
-                    highlightKey = highlightKey
-                )
-            settingsRecyclerView.apply {
-                layoutManager = LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false)
-                setHasFixedSize(true)
-            }
-            var previousStart: View =
-                when (PrefManager.getVal<Int>(PrefName.DefaultStartUpTab)) {
-                    0 -> uiSettingsAnime
-                    1 -> uiSettingsHome
-                    2 -> uiSettingsManga
-                    else -> uiSettingsHome
-                }
-            previousStart.alpha = 1f
-
-            fun uiDefault(
-                mode: Int,
-                current: View,
-            ) {
-                previousStart.alpha = 0.33f
-                previousStart = current
-                current.alpha = 1f
-                PrefManager.setVal(PrefName.DefaultStartUpTab, mode)
-                initActivity(context)
-            }
-
-            uiSettingsAnime.setOnClickListener {
-                uiDefault(0, it)
-            }
-
-            uiSettingsHome.setOnClickListener {
-                uiDefault(1, it)
-            }
-
-            uiSettingsManga.setOnClickListener {
-                uiDefault(2, it)
-            }
-        }
     }
 
     private fun passwordAlertDialog(
@@ -510,50 +114,36 @@ class SettingsCommonActivity : AppCompatActivity() {
     ) {
         val password = CharArray(16).apply { fill('0') }
 
-        // Inflate the dialog layout
-        val dialogView = DialogUserAgentBinding.inflate(layoutInflater)
-        val box = dialogView.userAgentTextBox
-        box.hint = getString(R.string.password)
-        box.setSingleLine()
-
-        val dialog =
-            AlertDialog
-                .Builder(this, R.style.MyPopup)
-                .setTitle(getString(R.string.enter_password))
-                .setView(dialogView.root)
-                .setPositiveButton(R.string.ok, null)
-                .setNegativeButton(R.string.cancel) { dialog, _ ->
-                    password.fill('0')
-                    dialog.dismiss()
-                    callback(null)
-                }.create()
-
+        lateinit var dialog: AlertDialog
+        val box = TextBoxState()
         fun handleOkAction() {
-            val editText = dialogView.userAgentTextBox
-            if (editText.text?.isNotBlank() == true) {
-                editText.text
-                    ?.toString()
-                    ?.trim()
-                    ?.toCharArray(password)
+            if (box.text.isNotBlank()) {
+                box.text.trim().toCharArray(password)
                 dialog.dismiss()
                 callback(password)
             } else {
                 toast(getString(R.string.password_cannot_be_empty))
             }
         }
-        box.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_DONE) {
-                handleOkAction()
-                true
-            } else {
-                false
-            }
-        }
-        dialogView.subtitle.visibility = View.VISIBLE
-        if (!isExporting) {
-            dialogView.subtitle.text =
-                getString(R.string.enter_password_to_decrypt_file)
-        }
+        val dialogView = textBoxView(
+            box,
+            getString(R.string.password),
+            getString(if (isExporting) R.string.exporting_requires_encryption else R.string.enter_password_to_decrypt_file),
+            singleLine = true,
+            onDone = ::handleOkAction,
+        )
+
+        dialog =
+            AlertDialog
+                .Builder(this, R.style.MyPopup)
+                .setTitle(getString(R.string.enter_password))
+                .setView(dialogView)
+                .setPositiveButton(R.string.ok, null)
+                .setNegativeButton(R.string.cancel) { dialog, _ ->
+                    password.fill('0')
+                    dialog.dismiss()
+                    callback(null)
+                }.create()
 
         dialog.window?.apply {
             setDimAmount(0.8f)
@@ -565,5 +155,296 @@ class SettingsCommonActivity : AppCompatActivity() {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             handleOkAction()
         }
+    }
+    internal fun showAppLockDialog() {
+        customAlertDialog().apply {
+            val passwordBox = TextBoxState()
+            val confirmBox = TextBoxState()
+            val canAuthenticate =
+                BiometricManager.from(applicationContext).canAuthenticate(
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+                ) == BiometricManager.BIOMETRIC_SUCCESS
+            val biometric = androidx.compose.runtime.mutableStateOf(PrefManager.getVal(PrefName.BiometricToken, "").isNotEmpty())
+            val forgot = androidx.compose.runtime.mutableStateOf(PrefManager.getVal<Boolean>(PrefName.OverridePassword))
+            val numberPassword = androidx.compose.foundation.text.KeyboardOptions(
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword,
+            )
+            val view = composeDialogView {
+                androidx.compose.foundation.layout.Column(
+                    androidx.compose.ui.Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(16.dp),
+                ) {
+                    androidx.compose.material3.TextField(
+                        colors = ani.dantotsu.util.underlineFieldColors(),
+                        value = passwordBox.text, onValueChange = { if (it.length <= 32) passwordBox.text = it },
+                        keyboardOptions = numberPassword,
+                        placeholder = { androidx.compose.material3.Text(stringResource(R.string.enter_password)) },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        modifier = androidx.compose.ui.Modifier.fillMaxWidth(),
+                    )
+                    androidx.compose.material3.TextField(
+                        colors = ani.dantotsu.util.underlineFieldColors(),
+                        value = confirmBox.text, onValueChange = { if (it.length <= 32) confirmBox.text = it },
+                        keyboardOptions = numberPassword,
+                        placeholder = { androidx.compose.material3.Text(stringResource(R.string.confirm_password)) },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        modifier = androidx.compose.ui.Modifier.fillMaxWidth(),
+                    )
+                    if (canAuthenticate) CheckLine(stringResource(R.string.enable_biometric), biometric)
+                    CheckLine(stringResource(R.string.enable_forgot_password), forgot)
+                }
+            }
+            setTitle(R.string.app_lock)
+            setCustomView(view)
+            setPosButton(R.string.ok) {
+                if (forgot.value) {
+                    PrefManager.setVal(PrefName.OverridePassword, true)
+                }
+                val password = passwordBox.text
+                val confirmPassword = confirmBox.text
+                if (password == confirmPassword && password.isNotEmpty()) {
+                    PrefManager.setVal(PrefName.AppPassword, password)
+                    if (biometric.value) {
+                        val canBiometricPrompt =
+                            BiometricManager.from(applicationContext)
+                                .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+                                BiometricManager.BIOMETRIC_SUCCESS
+
+                        if (canBiometricPrompt) {
+                            val biometricPrompt =
+                                BiometricPromptUtils.createBiometricPrompt(this@SettingsCommonActivity) { _ ->
+                                    val token = UUID.randomUUID().toString()
+                                    PrefManager.setVal(PrefName.BiometricToken, token)
+                                    toast(R.string.success)
+                                }
+                            val promptInfo = BiometricPromptUtils.createPromptInfo(this@SettingsCommonActivity)
+                            biometricPrompt.authenticate(promptInfo)
+                        }
+                    } else {
+                        PrefManager.setVal(PrefName.BiometricToken, "")
+                        toast(R.string.success)
+                    }
+                } else {
+                    toast(R.string.password_mismatch)
+                }
+            }
+            setNegButton(R.string.cancel)
+            setNeutralButton(R.string.remove) {
+                PrefManager.setVal(PrefName.AppPassword, "")
+                PrefManager.setVal(PrefName.BiometricToken, "")
+                PrefManager.setVal(PrefName.OverridePassword, false)
+                toast(R.string.success)
+            }
+            show()
+        }
+    }
+
+    internal fun showBackupRestoreDialog() {
+        val context = this
+        StoragePermissions.downloadsPermission(context)
+        val filteredLocations = Location.entries.filter { it.exportable }
+        val selectedArray = BooleanArray(filteredLocations.size) { false }
+        context.customAlertDialog().apply {
+            setTitle(R.string.backup_restore)
+            multiChoiceItems(
+                filteredLocations.map { it.name }.toTypedArray(),
+                selectedArray
+            ) { updatedSelection ->
+                for (i in updatedSelection.indices) {
+                    selectedArray[i] = updatedSelection[i]
+                }
+            }
+            setPosButton(R.string.button_restore) {
+                openDocumentLauncher.launch(arrayOf("*/*"))
+            }
+            setNegButton(R.string.button_backup) {
+                if (!selectedArray.contains(true)) {
+                    toast(R.string.no_location_selected)
+                    return@setNegButton
+                }
+                val selected = filteredLocations.filterIndexed { index, _ -> selectedArray[index] }
+                if (selected.contains(Location.Protected)) {
+                    passwordAlertDialog(true) { password ->
+                        if (password != null) {
+                            savePrefsToDownloads(
+                                "DantotsuSettings",
+                                PrefManager.exportAllPrefs(selected),
+                                context,
+                                password
+                            )
+                        } else {
+                            toast(R.string.password_cannot_be_empty)
+                        }
+                    }
+                } else {
+                    savePrefsToDownloads(
+                        "DantotsuSettings",
+                        PrefManager.exportAllPrefs(selected),
+                        context,
+                        null
+                    )
+                }
+            }
+            setNeutralButton(R.string.cancel) {}
+            show()
+        }
+    }
+
+    internal fun showChangeDownloadLocationDialog() {
+        val context = this
+        context.customAlertDialog().apply {
+            setTitle(R.string.change_download_location)
+            setMessage(R.string.download_location_msg)
+            setPosButton(R.string.ok) {
+                val oldUri = PrefManager.getVal<String>(PrefName.DownloadsDir)
+                launcher.registerForCallback { success ->
+                    if (success) {
+                        toast(getString(R.string.please_wait))
+                        val newUri = PrefManager.getVal<String>(PrefName.DownloadsDir)
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            Injekt.get<DownloadsManager>().moveDownloadsDir(
+                                context,
+                                Uri.parse(oldUri),
+                                Uri.parse(newUri)
+                            ) { finished, message ->
+                                if (finished) {
+                                    toast(getString(R.string.success))
+                                } else {
+                                    toast(message)
+                                }
+                            }
+                        }
+                    } else {
+                        toast(getString(R.string.error))
+                    }
+                }
+                launcher.launch()
+            }
+            setNegButton(R.string.cancel)
+            show()
+        }
+    }
+
+    internal fun showRebuildDownloadIndexDialog() {
+        customAlertDialog().apply {
+            setTitle(R.string.rebuild_download_index)
+            setMessage(R.string.rebuild_download_index_msg)
+            setPosButton(R.string.ok) {
+                toast(getString(R.string.please_wait))
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val recovered = Injekt.get<DownloadsManager>().rebuildIndexFromDisk()
+                    withContext(Dispatchers.Main) {
+                        toast(getString(R.string.rebuild_download_index_done, recovered))
+                    }
+                }
+            }
+            setNegButton(R.string.cancel)
+            show()
+        }
+    }
+}
+
+object CommonScreen : SettingsScreen("common", R.string.common, R.drawable.ic_lightbulb_24, R.string.common_desc) {
+
+    override val activity get() = SettingsCommonActivity::class.java
+
+    private val DNS = listOf(
+        "None", "Cloudflare", "Google", "AdGuard", "Quad9", "AliDNS", "DNSPod",
+        "360", "Quad101", "Mullvad", "Controld", "Njalla", "Shecan", "Libre",
+    )
+    private val MANAGERS = listOf("Default", "1DM", "ADM")
+
+    private fun common(host: SettingsHost) = host.activity as SettingsCommonActivity
+
+    override fun sections() = listOf(
+        Section(R.string.general, listOf(
+            segmentedRow(PrefName.DefaultStartUpTab, R.string.startUpTab, R.drawable.ic_round_home_24,
+                options = listOf(
+                    Segment(R.drawable.ic_round_movie_filter_24, R.string.anime),
+                    Segment(R.drawable.ic_round_home_24, R.string.home),
+                    Segment(R.drawable.ic_round_import_contacts_24, R.string.manga),
+                ),
+                onChange = { host, _ -> initActivity(host.activity) }),
+            actionRow("ui_settings", R.string.ui_settings, R.string.ui_settings_desc,
+                R.drawable.ic_round_auto_awesome_24, opensScreen = true,
+                onClick = { host, _ ->
+                    host.activity.startActivity(android.content.Intent(host.activity, UserInterfaceSettingsActivity::class.java))
+                }),
+            choiceRow(PrefName.DohProvider, R.string.selected_dns, R.drawable.ic_round_dns_24,
+                labels = { DNS }, onChange = { host, _ -> host.activity.restartApp() }),
+            switchRow(PrefName.ContinueMedia, R.string.always_continue_content, R.string.always_continue_content_desc,
+                R.drawable.ic_round_delete_24),
+            switchRow(PrefName.SearchSources, R.string.search_source_list, R.string.search_source_list_desc,
+                R.drawable.ic_round_search_sources_24),
+            switchRow(PrefName.RecentlyListOnly, R.string.recentlyListOnly, R.string.recentlyListOnly_desc,
+                R.drawable.ic_round_new_releases_24),
+        )),
+        Section(R.string.downloads, listOf(
+            choiceRow(PrefName.DownloadManager, R.string.download_manager_select, R.drawable.ic_download_24,
+                summary = R.string.download_manager_select_desc, labels = { MANAGERS }),
+            choiceRow(PrefName.MaxParallelDownloads, R.string.max_parallel_downloads, R.drawable.ic_download_24,
+                summary = R.string.max_parallel_downloads_desc,
+                labels = { c -> listOf(c.getString(R.string.max_parallel_downloads_off)) + (1..10).map { it.toString() } }),
+            switchRow(PrefName.DownloadWifiOnly, R.string.download_wifi_only, R.string.download_wifi_only_desc,
+                R.drawable.lan_24),
+            switchRow(PrefName.DownloadMangaAsCbz, R.string.download_manga_cbz, R.string.download_manga_cbz_desc,
+                R.drawable.ic_download_24),
+            actionRow("change_download_location", R.string.change_download_location,
+                R.string.change_download_location_desc, R.drawable.ic_round_source_24,
+                onClick = { host, _ -> common(host).showChangeDownloadLocationDialog() }),
+            actionRow("rebuild_download_index", R.string.rebuild_download_index, R.string.rebuild_download_index_desc,
+                R.drawable.ic_download_24, onClick = { host, _ -> common(host).showRebuildDownloadIndexDialog() }),
+        )),
+        Section(R.string.remote_section, listOf(
+            switchRow(PrefName.PhoneRemoteReceiver, R.string.remote_receiver, R.string.remote_receiver_desc,
+                R.drawable.ic_round_cast_24, refresh = true, onChange = { _, _ -> RemoteReceiver.refresh() }),
+            actionRow("remote_forget", R.string.remote_forget, R.string.remote_forget_desc,
+                R.drawable.ic_round_cast_24, visible = { RemoteStore.phones.count > 0 },
+                onClick = { host, _ ->
+                    RemoteStore.phones.forgetAll()
+                    // drops whoever is connected right now too
+                    PrefManager.setVal(PrefName.PhoneRemoteReceiver, false)
+                    RemoteReceiver.refresh()
+                    host.activity.recreate()
+                }),
+            actionRow("phone_remote", R.string.remote_title, R.string.remote_title_desc,
+                R.drawable.ic_round_cast_24, opensScreen = true,
+                onClick = { host, _ ->
+                    host.activity.startActivity(
+                        android.content.Intent(host.activity, PhoneRemoteActivity::class.java))
+                }),
+        )),
+        Section(R.string.settings_section_privacy_security, listOf(
+            actionRow("app_lock", R.string.app_lock, R.string.app_lock_desc, R.drawable.ic_round_lock_open_24,
+                keys = listOf(PrefName.AppPassword, PrefName.BiometricToken, PrefName.OverridePassword),
+                onClick = { host, _ -> common(host).showAppLockDialog() }),
+            switchRow(PrefName.HidePrivate, R.string.hide_private, R.string.hide_private_desc,
+                R.drawable.ic_round_remove_red_eye_24, onChange = { host, _ -> host.activity.restartApp() }),
+            switchRow(PrefName.AdultOnly, R.string.adult_only_content, R.string.adult_only_content_desc,
+                R.drawable.ic_round_nsfw_24, visible = { Anilist.adult },
+                onChange = { host, _ -> host.activity.restartApp() }),
+        )),
+        Section(R.string.settings_section_data_backup, listOf(
+            actionRow("data_storage", R.string.label_data_storage, R.string.label_data_storage_desc,
+                R.drawable.ic_round_folder_24, opensScreen = true,
+                onClick = { host, _ ->
+                    host.activity.startActivity(
+                        android.content.Intent(host.activity, ani.dantotsu.settings.data.SettingsDataActivity::class.java))
+                }),
+            actionRow("backup_restore", R.string.backup_restore, R.string.backup_restore_desc, R.drawable.backup_restore,
+                onClick = { host, _ -> common(host).showBackupRestoreDialog() }),
+        )),
+    )
+}
+
+
+@androidx.compose.runtime.Composable
+private fun CheckLine(text: String, state: androidx.compose.runtime.MutableState<Boolean>) {
+    androidx.compose.foundation.layout.Row(
+        androidx.compose.ui.Modifier.fillMaxWidth().clickable { state.value = !state.value },
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+    ) {
+        androidx.compose.material3.Checkbox(checked = state.value, onCheckedChange = null)
+        androidx.compose.material3.Text(text, modifier = androidx.compose.ui.Modifier.padding(start = 8.dp))
     }
 }

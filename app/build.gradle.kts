@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android)
     alias(libs.plugins.serialization)
+    alias(libs.plugins.compose)
     alias(libs.plugins.ksp)
     alias(libs.plugins.metro)
 }
@@ -120,6 +121,7 @@ android {
 
     buildFeatures {
         viewBinding = true
+        compose = true
         buildConfig = true
         aidl = true
     }
@@ -162,16 +164,17 @@ dependencies {
     // ffmpeg-kit for NativeVideoDownloader
     implementation(libs.ffmpeg.kit)
 
-    // Media3 & decoders
-    implementation(libs.bundles.media3)
-    implementation(libs.bundles.subtitles)
+    testImplementation(libs.junit)
+
+    // MPV Android Lib & Cast & MPD Parser
+    implementation(libs.mpv.lib)
+    implementation(libs.gms.cast)
     implementation(libs.mediarouter)
-    // HTTP/3 (QUIC) — media3-datasource-cronet:1.11.1 API surface:
-    // Tier 1 (GMS devices): CronetDataSource via Play Services CronetProvider — HTTP/3 + HTTP/2.
-    // Tier 2 (fallback / F-Droid): OkHttp — HTTP/2. CronetProvider absent → caught → falls through.
-    implementation(libs.media3.cronet)
-    // GMS Cronet provider — google flavor only; absent from F-Droid APK
-    add("googleImplementation", libs.play.services.cronet)
+    implementation(libs.mpd.parser)
+    implementation(libs.stax.api)
+
+    // QR codes for signing in on a TV from a phone
+    implementation(libs.qrcodegen)
 
     // Firebase
     add("googleImplementation", platform(libs.firebase.bom))
@@ -184,6 +187,7 @@ dependencies {
     // Kotlin
     implementation(libs.kotlin.reflect)
     implementation(libs.kotlin.stdlib)
+    implementation("com.github.Akariusedyeet:exttracker:231ccea")
 
     // Core libs
     implementation(libs.bundles.misc)
@@ -203,14 +207,17 @@ dependencies {
     // UI
     implementation(libs.material)
     implementation(libs.materialKolor)
-    implementation(files("libs/AnimatedBottomBar-7fcb9af.aar"))
-    implementation(libs.flexbox)
     implementation(libs.kenburns)
     implementation(libs.subsampling)
     implementation(libs.gesture)
     implementation(libs.webgpuviewer)
     implementation(libs.image.decoder)
     implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.activity.compose)
+    debugImplementation(libs.androidx.compose.ui.tooling)
     implementation(libs.mlkit.text.japanese)
     implementation(libs.mlkit.text)
     implementation(libs.play.services.base)

@@ -158,13 +158,19 @@
 #############################################
 # libtorrent4j
 #############################################
--keep class org.libtorrent4j.swig.libtorrent_jni { *; }
+-keep class org.libtorrent4j.swig.** { *; }
 
 #############################################
-# FFmpegKit (com.antonkarpenko)
+# MPV Player (io.github.animiruorg:mpv-android-lib)
 #############################################
--keep class com.antonkarpenko.ffmpegkit.** { *; }
--dontwarn com.antonkarpenko.ffmpegkit.**
+-keep class is.xyz.mpv.** { *; }
+-dontwarn is.xyz.mpv.**
+
+#############################################
+# FFmpegKit (com.arthenica.ffmpegkit)
+#############################################
+-keep class com.arthenica.ffmpegkit.** { *; }
+-dontwarn com.arthenica.ffmpegkit.**
 
 #############################################
 # WebGPU Viewer (ca.mpreg:webgpuviewer)
@@ -179,3 +185,14 @@
 -dontwarn com.google.mlkit.vision.**
 -keep class com.google.android.gms.internal.mlkit_vision_text** { *; }
 -dontwarn com.google.android.gms.internal.mlkit_vision_text**
+
+#############################################
+# MPD Parser (io.lindstrom:mpd-parser / Woodstox)
+#############################################
+-keep class io.lindstrom.mpd.** { *; }
+-keep class com.ctc.wstx.stax.** { *; }
+-keep class org.codehaus.stax2.** { *; }
+-keep class javax.xml.stream.** { *; }
+-dontwarn aQute.bnd.annotation.**
+-dontwarn com.ctc.wstx.shaded.msv_core.driver.textui.Driver
+-dontwarn org.osgi.framework.**

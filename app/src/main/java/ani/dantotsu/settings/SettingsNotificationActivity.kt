@@ -1,33 +1,31 @@
 package ani.dantotsu.settings
 
 import android.app.AlarmManager
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import android.os.Bundle
-import android.view.ViewGroup
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.LinearLayoutManager
 import ani.dantotsu.R
 import ani.dantotsu.connections.anilist.Anilist
 import ani.dantotsu.connections.anilist.api.NotificationType
-import ani.dantotsu.databinding.ActivitySettingsNotificationsBinding
-import ani.dantotsu.initActivity
 import ani.dantotsu.media.Media
-import ani.dantotsu.navBarHeight
 import ani.dantotsu.notifications.TaskScheduler
 import ani.dantotsu.notifications.anilist.AnilistNotificationWorker
 import ani.dantotsu.notifications.comment.CommentNotificationWorker
 import ani.dantotsu.notifications.subscription.SubscriptionHelper
 import ani.dantotsu.notifications.subscription.SubscriptionNotificationWorker
 import ani.dantotsu.openSettings
+import ani.dantotsu.settings.rows.Kind
+import ani.dantotsu.settings.rows.Row
+import ani.dantotsu.settings.rows.Section
+import ani.dantotsu.settings.rows.SettingsHost
+import ani.dantotsu.settings.rows.SettingsScreen
+import ani.dantotsu.settings.rows.SettingsScreenActivity
+import ani.dantotsu.settings.rows.actionRow
+import ani.dantotsu.settings.rows.choiceRow
+import ani.dantotsu.settings.rows.switchRow
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
-import ani.dantotsu.statusBarHeight
-import ani.dantotsu.themes.ThemeManager
 import ani.dantotsu.toast
 import ani.dantotsu.util.customAlertDialog
 import kotlinx.coroutines.Dispatchers
@@ -35,442 +33,295 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
-class SettingsNotificationActivity : AppCompatActivity() {
-    private lateinit var binding: ActivitySettingsNotificationsBinding
+class SettingsNotificationActivity : SettingsScreenActivity() {
+    override val screen get() = NotificationScreen
+}
+
+object NotificationScreen : SettingsScreen(
+    "notifications", R.string.notifications, R.drawable.ic_round_notifications_none_24, R.string.notifications_desc,
+) {
+
+    override val activity get() = SettingsNotificationActivity::class.java
+
     private var isImportingLists = false
     private var isImportingStatuses = false
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        ThemeManager(this).applyTheme()
-        initActivity(this)
+    private fun formatInterval(c: Context, minutes: Long): String {
+        if (minutes <= 0) return c.getString(R.string.do_not_update)
+        val mins = minutes % 60
+        val hours = minutes / 60
+        val hoursStr = if (hours > 0) "$hours hrs " else ""
+        val minsStr = if (mins > 0) "$mins mins" else ""
+        return "$hoursStr$minsStr"
+    }
+
+    private fun reschedule(host: SettingsHost) =
+        TaskScheduler.create(host.activity, PrefManager.getVal(PrefName.UseAlarmManager)).scheduleAllTasks(host.activity)
+
+    override fun sections() = listOf(
+        Section(R.string.subscriptions, listOf(
+            choiceRow(PrefName.SubscriptionNotificationInterval, R.string.subscriptions_checking_time,
+                R.drawable.ic_round_notifications_none_24, summary = R.string.subscriptions_info,
+                labels = { c -> SubscriptionNotificationWorker.checkIntervals.map { formatInterval(c, it) } },
+                onChange = { host, _ -> reschedule(host) }).withLongClick { reschedule(it) },
+            actionRow("view_subscriptions", R.string.view_subscriptions, R.string.view_subscriptions_desc,
+                R.drawable.ic_round_search_24,
+                onClick = { host, _ ->
+                    SubscriptionsBottomDialog.newInstance(SubscriptionHelper.getSubscriptions())
+                        .show(host.activity.supportFragmentManager, "subscriptions")
+                }),
+            actionRow("import_lists", R.string.import_anilist_lists_to_subscriptions,
+                R.string.import_anilist_lists_to_subscriptions_desc, R.drawable.ic_round_playlist_add_24,
+                onClick = { host, _ -> importAnilistLists(host) }),
+            actionRow("import_statuses", R.string.import_anilist_statuses_to_subscriptions,
+                R.string.import_anilist_statuses_to_subscriptions_desc, R.drawable.ic_round_playlist_add_24,
+                onClick = { host, _ -> importAnilistStatuses(host) }),
+            switchRow(PrefName.SubscriptionCheckingNotifications, R.string.notification_for_checking_subscriptions,
+                R.string.notification_for_checking_subscriptions_desc, R.drawable.ic_round_smart_button_24)
+                .withLongClick { openSettings(it.activity, null) },
+            switchRow(PrefName.SubscriptionPromptAtEnd, R.string.subscription_prompt_at_end,
+                R.string.subscription_prompt_at_end_desc, R.drawable.ic_round_smart_button_24),
+        )),
+        Section(R.string.settings_section_anilist_comments, listOf(
+            choiceRow(PrefName.AnilistNotificationInterval, R.string.anilist_notifications_interval,
+                R.drawable.ic_round_notifications_none_24, summary = R.string.anilist_notifications_checking_time_desc,
+                labels = { c -> AnilistNotificationWorker.checkIntervals.map { formatInterval(c, it) } },
+                onChange = { host, _ -> reschedule(host) }),
+            actionRow(PrefName.AnilistFilteredTypes.name, R.string.anilist_notification_filters,
+                R.string.anilist_notification_filters_desc, R.drawable.ic_anilist,
+                keys = listOf(PrefName.AnilistFilteredTypes), onClick = { host, _ -> editFilters(host) }),
+            choiceRow(PrefName.CommentNotificationInterval, R.string.comment_notifications_interval,
+                R.drawable.ic_round_notifications_none_24, summary = R.string.comment_notification_checking_time_desc,
+                labels = { c -> CommentNotificationWorker.checkIntervals.map { formatInterval(c, it) } },
+                onChange = { host, _ -> reschedule(host) }),
+        )),
+        Section(R.string.settings_section_reliability, listOf(
+            Row(
+                id = PrefName.UseAlarmManager.name, title = R.string.use_alarm_manager_reliable,
+                summary = R.string.use_alarm_manager_reliable_desc, icon = R.drawable.ic_anilist,
+                keys = listOf(PrefName.UseAlarmManager),
+                kind = Kind.Switch(get = { PrefManager.getVal(PrefName.UseAlarmManager) }, set = ::setAlarmManager),
+            ),
+        )),
+    )
+
+    private fun Row.withLongClick(action: (SettingsHost) -> Unit) = Row(
+        id = id, title = title, summary = summary, icon = icon, kind = kind, advanced = advanced,
+        visible = visible, enabled = enabled, keywords = keywords, keys = keys, extra = extra,
+        onLongClick = action,
+    )
+
+    /** Turning it on asks first and may open the exact-alarm page; cancel puts the switch back. */
+    private fun setAlarmManager(host: SettingsHost, on: Boolean) = with(host.activity) {
+        if (on) {
+            customAlertDialog().apply {
+                setTitle(R.string.use_alarm_manager)
+                setMessage(R.string.use_alarm_manager_confirm)
+                setPosButton(R.string.use) {
+                    PrefManager.setVal(PrefName.UseAlarmManager, true)
+                    val canSchedule = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                        (getSystemService(Context.ALARM_SERVICE) as AlarmManager).canScheduleExactAlarms()
+                    if (!canSchedule) {
+                        // AlarmPermissionStateReceiver switches the schedulers once granted
+                        startActivity(Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM",
+                            android.net.Uri.parse("package:$packageName")))
+                    } else {
+                        // stop the WorkManager jobs, otherwise every check runs twice
+                        // `this` here is the dialog builder, not a Context
+                        TaskScheduler.create(host.activity, false).cancelAllTasks()
+                        TaskScheduler.create(host.activity, true).scheduleAllTasks(host.activity)
+                    }
+                    host.refresh()
+                }
+                setNegButton(R.string.cancel) {
+                    PrefManager.setVal(PrefName.UseAlarmManager, false)
+                    host.refresh()
+                }
+                show()
+            }
+        } else {
+            PrefManager.setVal(PrefName.UseAlarmManager, false)
+            TaskScheduler.create(this, true).cancelAllTasks()
+            TaskScheduler.create(this, false).scheduleAllTasks(this)
+        }
+    }
+
+    private fun editFilters(host: SettingsHost) = with(host.activity) {
+        val types = NotificationType.entries.map { it.name }
+        val filteredTypes = PrefManager.getVal<Set<String>>(PrefName.AnilistFilteredTypes).toMutableSet()
+        val selected = types.map { filteredTypes.contains(it) }.toBooleanArray()
+        customAlertDialog().apply {
+            setTitle(R.string.anilist_notification_filters)
+            multiChoiceItems(
+                types.map { name ->
+                    name.replace("_", " ").lowercase().replaceFirstChar {
+                        if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString()
+                    }
+                }.toTypedArray(),
+                selected
+            ) { updatedSelected ->
+                types.forEachIndexed { index, type ->
+                    if (updatedSelected[index]) filteredTypes.add(type) else filteredTypes.remove(type)
+                }
+                PrefManager.setVal(PrefName.AnilistFilteredTypes, filteredTypes)
+            }
+            show()
+        }
+    }
+
+    private fun importAnilistLists(host: SettingsHost): Unit = with(host.activity) {
         val context = this
-        binding = ActivitySettingsNotificationsBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-        binding.apply {
-            var curTime = PrefManager.getVal<Int>(PrefName.SubscriptionNotificationInterval)
-            val timeNames = SubscriptionNotificationWorker.checkIntervals.map {
-                val mins = it % 60
-                val hours = it / 60
-                if (it > 0) "${if (hours > 0) "$hours hrs " else ""}${if (mins > 0) "$mins mins" else ""}"
-                else getString(R.string.do_not_update)
-            }.toTypedArray()
-            settingsNotificationsLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                topMargin = statusBarHeight
-                bottomMargin = navBarHeight
-            }
-            notificationSettingsBack.setOnClickListener {
-                onBackPressedDispatcher.onBackPressed()
-            }
-            val aTimeNames = AnilistNotificationWorker.checkIntervals.map { it.toInt() }
-            val aItems = aTimeNames.map {
-                val mins = it % 60
-                val hours = it / 60
-                if (it > 0) "${if (hours > 0) "$hours hrs " else ""}${if (mins > 0) "$mins mins" else ""}"
-                else getString(R.string.do_not_update)
-            }
-            val cTimeNames = CommentNotificationWorker.checkIntervals.map { it.toInt() }
-            val cItems = cTimeNames.map {
-                val mins = it % 60
-                val hours = it / 60
-                if (it > 0) "${if (hours > 0) "$hours hrs " else ""}${if (mins > 0) "$mins mins" else ""}"
-                else getString(R.string.do_not_update)
-            }
-            val highlightKey = intent.getStringExtra(ani.dantotsu.settings.search.SettingsSearchAdapter.EXTRA_HIGHLIGHT_KEY)
-            settingsRecyclerView.adapter = SettingsAdapter(
-                arrayListOf(
-                    Settings(
-                        type = 1,
-                        name = getString(
-                            R.string.subscriptions_checking_time_s,
-                            timeNames[curTime]
-                        ),
-                        desc = getString(R.string.subscriptions_info),
-                        icon = R.drawable.ic_round_notifications_none_24,
-                        onClick = {
-                            context.customAlertDialog().apply {
-                                setTitle(R.string.subscriptions_checking_time)
-                                singleChoiceItems(timeNames, curTime) { i ->
-                                    curTime = i
-                                    it.settingsTitle.text = getString(R.string.subscriptions_checking_time_s, timeNames[i])
-                                    PrefManager.setVal(PrefName.SubscriptionNotificationInterval, curTime)
-                                    TaskScheduler.create(context, PrefManager.getVal(PrefName.UseAlarmManager)).scheduleAllTasks(context)
-                                }
-                                show()
-                            }
-                        },
-                        onLongClick = {
-                            TaskScheduler.create(
-                                context, PrefManager.getVal(PrefName.UseAlarmManager)
-                            ).scheduleAllTasks(context)
+        if (isImportingLists) {
+            toast(getString(R.string.loading))
+            return@with
+        }
+        isImportingLists = true
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val userId = Anilist.userid
+                    ?: PrefManager.getVal<String>(PrefName.AnilistUserId).toIntOrNull()
+                if (userId == null) {
+                    withContext(Dispatchers.Main) { toast(getString(R.string.login_to_anilist_first)) }
+                    return@launch
+                }
+
+                val animeLists = Anilist.query.getMediaLists(true, userId)
+                val mangaLists = Anilist.query.getMediaLists(false, userId)
+
+                val selectableLists = linkedMapOf<String, ArrayList<Media>>()
+                fun addSelectableLists(prefix: String, lists: MutableMap<String, ArrayList<Media>>) {
+                    lists.forEach { (name, media) ->
+                        if (name != "All" && name != "Favourites" && media.isNotEmpty()) {
+                            selectableLists["$prefix • $name"] = media
                         }
-                    ),
-                    Settings(
-                        type = 1,
-                        name = getString(R.string.view_subscriptions),
-                        desc = getString(R.string.view_subscriptions_desc),
-                        icon = R.drawable.ic_round_search_24,
-                        onClick = {
-                            val subscriptions = SubscriptionHelper.getSubscriptions()
-                            SubscriptionsBottomDialog.newInstance(subscriptions).show(
-                                supportFragmentManager,
-                                "subscriptions"
-                            )
-                        }
-                    ),
-                    Settings(
-                        type = 1,
-                        name = getString(R.string.import_anilist_lists_to_subscriptions),
-                        desc = getString(R.string.import_anilist_lists_to_subscriptions_desc),
-                        icon = R.drawable.ic_round_playlist_add_24,
-                        onClick = {
-                            if (isImportingLists) {
-                                toast(getString(R.string.loading))
-                                return@Settings
-                            }
-                            isImportingLists = true
+                    }
+                }
+                addSelectableLists(getString(R.string.anime), animeLists)
+                addSelectableLists(getString(R.string.manga), mangaLists)
+
+                if (selectableLists.isEmpty()) {
+                    withContext(Dispatchers.Main) { toast(getString(R.string.no_lists_available_to_import)) }
+                    return@launch
+                }
+
+                val titles = selectableLists.keys.toTypedArray()
+                val selected = BooleanArray(titles.size) { false }
+                withContext(Dispatchers.Main) {
+                    context.customAlertDialog().apply {
+                        setTitle(R.string.select_lists_to_import)
+                        multiChoiceItems(titles, selected) {}
+                        setPosButton(R.string.import_action) {
                             lifecycleScope.launch(Dispatchers.IO) {
-                                try {
-                                    val userId = (Anilist.userid
-                                        ?: PrefManager.getVal<String>(PrefName.AnilistUserId).toIntOrNull())
-                                    if (userId == null) {
-                                        withContext(Dispatchers.Main) { toast(getString(R.string.login_to_anilist_first)) }
-                                        return@launch
-                                    }
-
-                                    val animeLists = Anilist.query.getMediaLists(true, userId)
-                                    val mangaLists = Anilist.query.getMediaLists(false, userId)
-
-                                    val selectableLists = linkedMapOf<String, ArrayList<Media>>()
-                                    fun addSelectableLists(prefix: String, lists: MutableMap<String, ArrayList<Media>>) {
-                                        lists.forEach { (name, media) ->
-                                            if (name != "All" && name != "Favourites" && media.isNotEmpty()) {
-                                                selectableLists["$prefix • $name"] = media
+                                val existingIds = SubscriptionHelper.getSubscriptions().keys.toMutableSet()
+                                var importedCount = 0
+                                titles.forEachIndexed { index, title ->
+                                    if (selected[index]) {
+                                        selectableLists[title]?.forEach { media ->
+                                            if (!existingIds.contains(media.id)) {
+                                                existingIds.add(media.id)
+                                                importedCount++
+                                                SubscriptionHelper.saveSubscription(media, true)
                                             }
                                         }
                                     }
-                                    addSelectableLists(getString(R.string.anime), animeLists)
-                                    addSelectableLists(getString(R.string.manga), mangaLists)
-
-                                    if (selectableLists.isEmpty()) {
-                                        withContext(Dispatchers.Main) { toast(getString(R.string.no_lists_available_to_import)) }
-                                        return@launch
-                                    }
-
-                                    val titles = selectableLists.keys.toTypedArray()
-                                    val selected = BooleanArray(titles.size) { false }
-                                    withContext(Dispatchers.Main) {
-                                        context.customAlertDialog().apply {
-                                            setTitle(R.string.select_lists_to_import)
-                                            multiChoiceItems(titles, selected) {}
-                                            setPosButton(R.string.import_action) {
-                                                lifecycleScope.launch(Dispatchers.IO) {
-                                                    val existingIds = SubscriptionHelper.getSubscriptions().keys.toMutableSet()
-                                                    var importedCount = 0
-                                                    titles.forEachIndexed { index, title ->
-                                                        if (selected[index]) {
-                                                            selectableLists[title]?.forEach { media ->
-                                                                if (!existingIds.contains(media.id)) {
-                                                                    existingIds.add(media.id)
-                                                                    importedCount++
-                                                                    SubscriptionHelper.saveSubscription(media, true)
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    withContext(Dispatchers.Main) {
-                                                        toast(
-                                                            getString(
-                                                                R.string.imported_subscriptions_count,
-                                                                importedCount
-                                                            )
-                                                        )
-                                                        isImportingLists = false
-                                                    }
-                                                }
-                                            }
-                                            setNegButton(R.string.cancel) { isImportingLists = false }
-                                            show()
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                    withContext(Dispatchers.Main) { isImportingLists = false }
+                                }
+                                withContext(Dispatchers.Main) {
+                                    toast(getString(R.string.imported_subscriptions_count, importedCount))
+                                    isImportingLists = false
                                 }
                             }
                         }
-                    ),
-                    Settings(
-                        type = 1,
-                        name = getString(R.string.import_anilist_statuses_to_subscriptions),
-                        desc = getString(R.string.import_anilist_statuses_to_subscriptions_desc),
-                        icon = R.drawable.ic_round_playlist_add_24,
-                        onClick = {
-                            if (isImportingStatuses) {
-                                toast(getString(R.string.loading))
-                                return@Settings
-                            }
-                            isImportingStatuses = true
+                        setNegButton(R.string.cancel) { isImportingLists = false }
+                        show()
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { isImportingLists = false }
+            }
+        }
+    }
+
+    private fun importAnilistStatuses(host: SettingsHost): Unit = with(host.activity) {
+        val context = this
+        if (isImportingStatuses) {
+            toast(getString(R.string.loading))
+            return@with
+        }
+        isImportingStatuses = true
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val userId = Anilist.userid
+                    ?: PrefManager.getVal<String>(PrefName.AnilistUserId).toIntOrNull()
+                if (userId == null) {
+                    withContext(Dispatchers.Main) { toast(getString(R.string.login_to_anilist_first)) }
+                    return@launch
+                }
+
+                val animeLists = Anilist.query.getMediaLists(true, userId)
+                val mangaLists = Anilist.query.getMediaLists(false, userId)
+                val animeAll = animeLists["All"] ?: arrayListOf()
+                val mangaAll = mangaLists["All"] ?: arrayListOf()
+
+                if (animeAll.isEmpty() && mangaAll.isEmpty()) {
+                    withContext(Dispatchers.Main) { toast(getString(R.string.no_lists_available_to_import)) }
+                    return@launch
+                }
+
+                val statusKeys = resources.getStringArray(R.array.status)
+                val animeStatuses = resources.getStringArray(R.array.status_anime)
+                val mangaStatuses = resources.getStringArray(R.array.status_manga)
+                val count = minOf(statusKeys.size, animeStatuses.size, mangaStatuses.size)
+                val titles = ArrayList<String>(count * 2)
+                val statusMeta = ArrayList<Pair<Boolean, String>>(count * 2)
+                repeat(count) { index ->
+                    titles.add("${getString(R.string.anime)} • ${animeStatuses[index]}")
+                    statusMeta.add(true to statusKeys[index])
+                    titles.add("${getString(R.string.manga)} • ${mangaStatuses[index]}")
+                    statusMeta.add(false to statusKeys[index])
+                }
+                val selected = BooleanArray(titles.size) { false }
+
+                withContext(Dispatchers.Main) {
+                    context.customAlertDialog().apply {
+                        setTitle(R.string.select_statuses_to_import)
+                        multiChoiceItems(titles.toTypedArray(), selected) {}
+                        setPosButton(R.string.import_action) {
                             lifecycleScope.launch(Dispatchers.IO) {
-                                try {
-                                    val userId = (Anilist.userid
-                                        ?: PrefManager.getVal<String>(PrefName.AnilistUserId).toIntOrNull())
-                                    if (userId == null) {
-                                        withContext(Dispatchers.Main) { toast(getString(R.string.login_to_anilist_first)) }
-                                        return@launch
+                                val animeSelected = mutableSetOf<String>()
+                                val mangaSelected = mutableSetOf<String>()
+                                statusMeta.forEachIndexed { index, (isAnime, status) ->
+                                    if (selected[index]) {
+                                        if (isAnime) animeSelected.add(status)
+                                        else mangaSelected.add(status)
                                     }
-
-                                    val animeLists = Anilist.query.getMediaLists(true, userId)
-                                    val mangaLists = Anilist.query.getMediaLists(false, userId)
-                                    val animeAll = animeLists["All"] ?: arrayListOf()
-                                    val mangaAll = mangaLists["All"] ?: arrayListOf()
-
-                                    if (animeAll.isEmpty() && mangaAll.isEmpty()) {
-                                        withContext(Dispatchers.Main) { toast(getString(R.string.no_lists_available_to_import)) }
-                                        return@launch
-                                    }
-
-                                    val statusKeys = resources.getStringArray(R.array.status)
-                                    val animeStatuses = resources.getStringArray(R.array.status_anime)
-                                    val mangaStatuses = resources.getStringArray(R.array.status_manga)
-                                    val count = minOf(
-                                        statusKeys.size,
-                                        animeStatuses.size,
-                                        mangaStatuses.size
-                                    )
-                                    val titles = ArrayList<String>(count * 2)
-                                    val statusMeta = ArrayList<Pair<Boolean, String>>(count * 2)
-                                    repeat(count) { index ->
-                                        titles.add("${getString(R.string.anime)} • ${animeStatuses[index]}")
-                                        statusMeta.add(true to statusKeys[index])
-                                        titles.add("${getString(R.string.manga)} • ${mangaStatuses[index]}")
-                                        statusMeta.add(false to statusKeys[index])
-                                    }
-                                    val selected = BooleanArray(titles.size) { false }
-
-                                    withContext(Dispatchers.Main) {
-                                        context.customAlertDialog().apply {
-                                            setTitle(R.string.select_statuses_to_import)
-                                            multiChoiceItems(titles.toTypedArray(), selected) {}
-                                            setPosButton(R.string.import_action) {
-                                                lifecycleScope.launch(Dispatchers.IO) {
-                                                    val animeSelected = mutableSetOf<String>()
-                                                    val mangaSelected = mutableSetOf<String>()
-                                                    statusMeta.forEachIndexed { index, (isAnime, status) ->
-                                                        if (selected[index]) {
-                                                            if (isAnime) animeSelected.add(status)
-                                                            else mangaSelected.add(status)
-                                                        }
-                                                    }
-                                                    val existingIds =
-                                                        SubscriptionHelper.getSubscriptions().keys.toMutableSet()
-                                                    var importedCount = 0
-                                                    fun importMedia(
-                                                        list: List<Media>,
-                                                        statuses: Set<String>
-                                                    ) {
-                                                        list.forEach { media ->
-                                                            if (media.userStatus != null &&
-                                                                statuses.contains(media.userStatus)
-                                                            ) {
-                                                                if (!existingIds.contains(media.id)) {
-                                                                    existingIds.add(media.id)
-                                                                    importedCount++
-                                                                    SubscriptionHelper.saveSubscription(media, true)
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    importMedia(animeAll, animeSelected)
-                                                    importMedia(mangaAll, mangaSelected)
-                                                    withContext(Dispatchers.Main) {
-                                                        toast(
-                                                            getString(
-                                                                R.string.imported_subscriptions_count,
-                                                                importedCount
-                                                            )
-                                                        )
-                                                        isImportingStatuses = false
-                                                    }
-                                                }
+                                }
+                                val existingIds = SubscriptionHelper.getSubscriptions().keys.toMutableSet()
+                                var importedCount = 0
+                                fun importMedia(list: List<Media>, statuses: Set<String>) {
+                                    list.forEach { media ->
+                                        if (media.userStatus != null && statuses.contains(media.userStatus)) {
+                                            if (!existingIds.contains(media.id)) {
+                                                existingIds.add(media.id)
+                                                importedCount++
+                                                SubscriptionHelper.saveSubscription(media, true)
                                             }
-                                            setNegButton(R.string.cancel) { isImportingStatuses = false }
-                                            show()
                                         }
                                     }
-                                } catch (e: Exception) {
-                                    withContext(Dispatchers.Main) { isImportingStatuses = false }
+                                }
+                                importMedia(animeAll, animeSelected)
+                                importMedia(mangaAll, mangaSelected)
+                                withContext(Dispatchers.Main) {
+                                    toast(getString(R.string.imported_subscriptions_count, importedCount))
+                                    isImportingStatuses = false
                                 }
                             }
                         }
-                    ),
-                    Settings(
-                        type = 1,
-                        name = getString(R.string.anilist_notification_filters),
-                        desc = getString(R.string.anilist_notification_filters_desc),
-                        icon = R.drawable.ic_anilist,
-                        onClick = {
-                            val types = NotificationType.entries.map { it.name }
-                            val filteredTypes =
-                                PrefManager.getVal<Set<String>>(PrefName.AnilistFilteredTypes)
-                                    .toMutableSet()
-                            val selected = types.map { filteredTypes.contains(it) }.toBooleanArray()
-                            context.customAlertDialog().apply {
-                                 setTitle(R.string.anilist_notification_filters)
-                                 multiChoiceItems(
-                                    types.map { name ->
-                                        name.replace("_", " ").lowercase().replaceFirstChar {
-                                        if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString()
-                                    } }.toTypedArray(),
-                                    selected
-                                ) { updatedSelected ->
-                                types.forEachIndexed { index, type ->
-                                    if (updatedSelected[index]) {
-                                        filteredTypes.add(type)
-                                    } else {
-                                        filteredTypes.remove(type)
-                                    }
-                                }
-                                    PrefManager.setVal(PrefName.AnilistFilteredTypes, filteredTypes)
-                                }
-                                show()
-                            }
-                        }
-
-                    ),
-                    Settings(
-                        type = 1,
-                        name = getString(
-                            R.string.anilist_notifications_checking_time,
-                            aItems[PrefManager.getVal(PrefName.AnilistNotificationInterval)]
-                        ),
-                        desc = getString(R.string.anilist_notifications_checking_time_desc),
-                        icon = R.drawable.ic_round_notifications_none_24,
-                        onClick = {
-                            context.customAlertDialog().apply {
-                                 setTitle(R.string.subscriptions_checking_time)
-                                 singleChoiceItems(
-                                    aItems.toTypedArray(),
-                                    PrefManager.getVal<Int>(PrefName.AnilistNotificationInterval)
-                                ) { i ->
-                                    PrefManager.setVal(PrefName.AnilistNotificationInterval, i)
-                                    it.settingsTitle.text =
-                                        getString(
-                                            R.string.anilist_notifications_checking_time,
-                                            aItems[i]
-                                        )
-                                    TaskScheduler.create(
-                                        context, PrefManager.getVal(PrefName.UseAlarmManager)
-                                    ).scheduleAllTasks(context)
-                                }
-                                show()
-                            }
-                        }
-                    ),
-                    Settings(
-                        type = 1,
-                        name = getString(
-                            R.string.comment_notification_checking_time,
-                            cItems[PrefManager.getVal(PrefName.CommentNotificationInterval)]
-                        ),
-                        desc = getString(R.string.comment_notification_checking_time_desc),
-                        icon = R.drawable.ic_round_notifications_none_24,
-                        onClick = {
-                            context.customAlertDialog().apply {
-                                 setTitle(R.string.subscriptions_checking_time)
-                                 singleChoiceItems(
-                                    cItems.toTypedArray(),
-                                    PrefManager.getVal<Int>(PrefName.CommentNotificationInterval)
-                                ) {  i ->
-                                    PrefManager.setVal(PrefName.CommentNotificationInterval, i)
-                                    it.settingsTitle.text =
-                                        getString(
-                                            R.string.comment_notification_checking_time,
-                                            cItems[i]
-                                        )
-                                    TaskScheduler.create(
-                                        context, PrefManager.getVal(PrefName.UseAlarmManager)
-                                    ).scheduleAllTasks(context)
-                                }
-                                show()
-                            }
-                        }
-                    ),
-                    Settings(
-                        type = 2,
-                        name = getString(R.string.notification_for_checking_subscriptions),
-                        desc = getString(R.string.notification_for_checking_subscriptions_desc),
-                        icon = R.drawable.ic_round_smart_button_24,
-                        isChecked = PrefManager.getVal(PrefName.SubscriptionCheckingNotifications),
-                        switch = { isChecked, _ ->
-                            PrefManager.setVal(
-                                PrefName.SubscriptionCheckingNotifications,
-                                isChecked
-                            )
-                        },
-                        onLongClick = {
-                            openSettings(context, null)
-                        }
-                    ),
-                    Settings(
-                        type = 2,
-                        name = getString(R.string.subscription_prompt_at_end),
-                        desc = getString(R.string.subscription_prompt_at_end_desc),
-                        icon = R.drawable.ic_round_smart_button_24,
-                        isChecked = PrefManager.getVal(PrefName.SubscriptionPromptAtEnd),
-                        switch = { isChecked, _ ->
-                            PrefManager.setVal(
-                                PrefName.SubscriptionPromptAtEnd,
-                                isChecked
-                            )
-                        }
-                    ),
-                    Settings(
-                        type = 2,
-                        name = getString(R.string.use_alarm_manager_reliable),
-                        desc = getString(R.string.use_alarm_manager_reliable_desc),
-                        icon = R.drawable.ic_anilist,
-                        isChecked = PrefManager.getVal(PrefName.UseAlarmManager),
-                        switch = { isChecked, view ->
-                            if (isChecked) {
-                                context.customAlertDialog().apply {
-                                     setTitle(R.string.use_alarm_manager)
-                                     setMessage(R.string.use_alarm_manager_confirm)
-                                     setPosButton(R.string.use) {
-                                        PrefManager.setVal(PrefName.UseAlarmManager, true)
-                                        val canSchedule = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-                                            (getSystemService(Context.ALARM_SERVICE) as AlarmManager).canScheduleExactAlarms()
-                                        if (!canSchedule) {
-                                            // AlarmPermissionStateReceiver switches the schedulers once granted
-                                            val intent =
-                                                Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM", android.net.Uri.parse("package:${context.packageName}"))
-                                            startActivity(intent)
-                                            view.settingsButton.isChecked = true
-                                        } else {
-                                            // stop the WorkManager jobs, otherwise every check runs twice
-                                            TaskScheduler.create(context, false).cancelAllTasks()
-                                            TaskScheduler.create(context, true).scheduleAllTasks(context)
-                                        }
-                                    }
-                                    setNegButton(R.string.cancel) {
-                                        view.settingsButton.isChecked = false
-                                        PrefManager.setVal(PrefName.UseAlarmManager, false)
-                                    }
-                                    show()
-                                }
-                            } else {
-                                PrefManager.setVal(PrefName.UseAlarmManager, false)
-                                TaskScheduler.create(context, true).cancelAllTasks()
-                                TaskScheduler.create(context, false)
-                                    .scheduleAllTasks(context)
-                            }
-                        },
-                    ),
-                ),
-                highlightKey = highlightKey
-            )
-            settingsRecyclerView.apply {
-                layoutManager = LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false)
-                setHasFixedSize(true)
+                        setNegButton(R.string.cancel) { isImportingStatuses = false }
+                        show()
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { isImportingStatuses = false }
             }
         }
     }

@@ -17,7 +17,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
-import androidx.media3.common.util.UnstableApi
 import ani.dantotsu.FileUrl
 import ani.dantotsu.R
 import ani.dantotsu.addons.download.DownloadAddonManager
@@ -26,7 +25,6 @@ import ani.dantotsu.defaultHeaders
 import ani.dantotsu.download.DownloadedType
 import ani.dantotsu.download.DownloadsManager
 import ani.dantotsu.download.DownloadsManager.Companion.getSubDirectory
-import ani.dantotsu.download.video.DrmDownloader
 import ani.dantotsu.download.anime.AnimeDownloaderService.AnimeDownloadTask.Companion.getTaskName
 import ani.dantotsu.download.findValidName
 import ani.dantotsu.media.Media
@@ -86,6 +84,7 @@ class AnimeDownloaderService : Service() {
     private val mutex = Mutex()
     private var queueJob: Job? = null
     private val queueMutex = Mutex()
+    private val mediaInfoMutex = Mutex()
     private val currentTasks get() = AnimeServiceDataSingleton.currentTasks
     private val ffExtension = Injekt.get<DownloadAddonManager>().extension?.extension
 
@@ -225,7 +224,6 @@ class AnimeDownloaderService : Service() {
         }
     }
 
-    @UnstableApi
     fun cancelDownload(taskName: String) {
         val tasks = mutableListOf<AnimeDownloadTask>()
         tasks.addAll(AnimeServiceDataSingleton.downloadQueue.filter { it.getTaskName() == taskName })
@@ -291,295 +289,252 @@ class AnimeDownloaderService : Service() {
         notificationManager.notify(NOTIFICATION_ID, builder.build())
     }
 
-    @androidx.annotation.OptIn(UnstableApi::class)
+    @Suppress("ComplexMethod", "LongMethod")
     suspend fun download(task: AnimeDownloadTask) {
         withContext(Dispatchers.IO) {
-            if (PrefManager.getVal<Boolean>(PrefName.DownloadWifiOnly) && !ani.dantotsu.isWifiConnected(this@AnimeDownloaderService)) {
-                task.sourceMedia?.id?.let { mediaId ->
-                    broadcastDownloadFailed(task.episode, mediaId)
-                }
-                withContext(Dispatchers.Main) {
-                    snackString(getString(R.string.download_wifi_only_warning))
-                }
-                return@withContext
-            }
+            if (checkWifiRestricted(task)) return@withContext
+            val notifi = checkNotificationPermission()
             try {
-                val notifi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    ContextCompat.checkSelfPermission(
-                        this@AnimeDownloaderService,
-                        Manifest.permission.POST_NOTIFICATIONS
-                    ) == PackageManager.PERMISSION_GRANTED
-                } else {
-                    true
+                updateInitialNotification(task, notifi)
+
+                val baseOutputDir = getSubDirectory(this@AnimeDownloaderService, MediaType.ANIME, false, task.title)
+                    ?: throw Exception("Failed to create output directory")
+                val outputDir = getSubDirectory(this@AnimeDownloaderService, MediaType.ANIME, false, task.title, task.episode)
+                    ?: throw Exception("Failed to create output directory")
+
+                if (task.video.drm != null) {
+                    throw UnsupportedOperationException("DRM-protected streams (${task.video.drm.scheme}) are not supported for offline download")
                 }
 
-                builder.setContentText("Downloading ${getTaskName(task.title, task.episode)}")
-                if (notifi) {
-                    withContext(Dispatchers.Main) {
-                        notificationManager.notify(NOTIFICATION_ID, builder.build())
-                    }
-                }
-
-                val baseOutputDir = getSubDirectory(
-                    this@AnimeDownloaderService,
-                    MediaType.ANIME,
-                    false,
-                    task.title
-                ) ?: throw Exception("Failed to create output directory")
-                val outputDir = getSubDirectory(
-                    this@AnimeDownloaderService,
-                    MediaType.ANIME,
-                    false,
-                    task.title,
-                    task.episode
-                ) ?: throw Exception("Failed to create output directory")
-
-                // FFmpeg would need the content key to make anything playable out of an
-                // encrypted stream, so those are stored as-is next to a persistent license.
-                val drm = task.video.drm
-                val offlineDrm = drm?.offline
-                if (offlineDrm != null) {
-                    saveMediaInfo(task, baseOutputDir)
-                    val lastPercent = java.util.concurrent.atomic.AtomicInteger(-1)
-                    val result = DrmDownloader.download(
-                        context = this@AnimeDownloaderService,
-                        drm = offlineDrm,
-                        scheme = drm.scheme,
-                        outputDir = outputDir,
-                    ) { percent ->
-                        // Fires once per segment, and an episode has hundreds of them.
-                        if (task.cancelled || lastPercent.getAndSet(percent) == percent) {
-                            return@download
-                        }
-                        AnimeServiceDataSingleton.progress[task.getTaskName()] = percent
-                        builder.setProgress(100, percent, false)
-                        if (notifi) notificationManager.notify(NOTIFICATION_ID, builder.build())
-                        broadcastDownloadProgress(task.episode, percent, task.sourceMedia?.id, 0L, 0L)
-                    }
-                    if (task.cancelled) return@withContext
-                    Logger.log(
-                        "DRM download finished; license valid for " +
-                            "${result.licenseSeconds}s, playback window ${result.playbackSeconds}s"
-                    )
-                    completeDownload(task, notifi)
-                    return@withContext
-                }
-
-                val extension = ffExtension!!.getFileExtension()
-                outputDir.findFile("${task.getTaskName().findValidName()}.${extension.first}")
-                    ?.delete()
-
-                val outputFile =
-                    outputDir.createFile(
-                        extension.second,
-                        "${task.getTaskName()}.${extension.first}"
-                    )
-                        ?: throw Exception("Failed to create output file")
-
-                val percent = java.util.concurrent.atomic.AtomicInteger(0)
-                val lastPublishedPercent = java.util.concurrent.atomic.AtomicInteger(-1)
-                val lastUiMs = java.util.concurrent.atomic.AtomicLong(0L)
-                var ffTask = -1L
-                val path = ffExtension.setDownloadPath(
-                    this@AnimeDownloaderService,
-                    outputFile.uri
-                )
-                if (!task.video.file.headers.containsKey("User-Agent")
-                    && !task.video.file.headers.containsKey("user-agent")
-                ) {
-                    val newHeaders = task.video.file.headers.toMutableMap()
-                    newHeaders["User-Agent"] = defaultHeaders["User-Agent"]!!
-                    task.video.file.headers = newHeaders
-                }
-
-                fun publishProgress(force: Boolean = false) {
-                    // Drop all UI/notification updates after user cancel
-                    if (task.cancelled) return
-                    val p = percent.get().coerceIn(0, 99)
-                    // Broadcast to UI only when percent changes (or forced on complete)
-                    if (!force && p == lastPublishedPercent.get()) return
-                    lastPublishedPercent.set(p)
-                    lastUiMs.set(SystemClock.elapsedRealtime())
-                    AnimeServiceDataSingleton.progress[task.getTaskName()] = p
-                    builder.setProgress(100, p, false)
-                    builder.setContentText(
-                        "${getTaskName(task.title, task.episode)} · $p%"
-                    )
-                    val sessionId = ffTask
-                    val addonDownloaded =
-                        if (sessionId != -1L) ffExtension.getDownloadedBytes(sessionId) else -1L
-                    val addonEstimated =
-                        if (sessionId != -1L) ffExtension.getEstimatedTotalBytes(sessionId) else -1L
-                    val downloadedBytes =
-                        if (addonDownloaded > 0L) addonDownloaded else outputFile.length()
-                    val estimatedTotalBytes =
-                        if (addonEstimated > 0L) addonEstimated
-                        else SizeFormatter.estimateTotalBytesByPercent(downloadedBytes, p)
-                    broadcastDownloadProgress(
-                        task.episode,
-                        p,
-                        task.sourceMedia?.id,
-                        downloadedBytes,
-                        estimatedTotalBytes
-                    )
-                    if (notifi) {
-                        try {
-                            notificationManager.notify(NOTIFICATION_ID, builder.build())
-                        } catch (_: SecurityException) {
-                            // POST_NOTIFICATIONS may be missing on some devices mid-download
-                        }
-                    }
-                }
-
-                if (task.cancelled) return@withContext
-
-                // Downloader sends percent * 1000 via statCallback
-                ffTask = ffExtension.executeFFMpeg(
-                    task.video.file.url,
-                    path,
-                    task.video.file.headers,
-                    task.subtitle,
-                    task.audio,
-                ) {
-                    if (task.cancelled) return@executeFFMpeg
-                    if (it > 0) {
-                        percent.set((it / 1000.0).toInt().coerceIn(0, 99))
-                        publishProgress(force = false)
-                    }
-                }
-                task.sessionId = ffTask
-                // If canceled while executeFFMpeg was starting, stop engine immediately
-                if (task.cancelled) {
-                    ffExtension.cancelDownload(ffTask)
-                    return@withContext
-                }
-                currentTasks.find { it.getTaskName() == task.getTaskName() }?.sessionId =
-                    ffTask
-
-                saveMediaInfo(task, baseOutputDir)
-
-                // Wait for completion; UI progress only on percent change via statCallback
-                while (!task.cancelled && ffExtension.getState(ffTask) != "COMPLETED") {
-                    if (ffExtension.getState(ffTask) == "FAILED") {
-                        Logger.log("Download failed")
-                        builder.setContentText(
-                            "${
-                                getTaskName(
-                                    task.title,
-                                    task.episode
-                                )
-                            } Download failed"
-                        )
-                        if (notifi) {
-                            withContext(Dispatchers.Main) {
-                                notificationManager.notify(NOTIFICATION_ID, builder.build())
-                            }
-                        }
-                        toast("${getTaskName(task.title, task.episode)} Download failed")
-                        Logger.log("Download failed: ${ffExtension.getStackTrace(ffTask)}")
-                        downloadsManager.removeDownload(
-                            DownloadedType(
-                                task.title,
-                                task.episode,
-                                MediaType.ANIME,
-                            ),
-                            false
-                        ) {}
-                        Injekt.get<CrashlyticsInterface>().logException(
-                            Exception(
-                                "Anime Download failed:" +
-                                        " ${getTaskName(task.title, task.episode)}" +
-                                        " url: ${task.video.file.url}" +
-                                        " title: ${task.title}" +
-                                        " episode: ${task.episode}"
-                            )
-                        )
-                        currentTasks.removeAll { it.getTaskName() == task.getTaskName() }
-                        broadcastDownloadFailed(task.episode, task.sourceMedia?.id)
-                        break
-                    }
-                    kotlinx.coroutines.delay(300.milliseconds)
-                }
-                if (task.cancelled) {
-                    ffExtension.cancelDownload(ffTask)
-                    return@withContext
-                }
-                publishProgress(force = true)
-                if (ffExtension.getState(ffTask) == "COMPLETED") {
-                    if (task.cancelled) return@withContext
-                    if (ffExtension.hadError(ffTask)) {
-                        Logger.log("Download failed")
-                        builder.setContentText(
-                            "${
-                                getTaskName(
-                                    task.title,
-                                    task.episode
-                                )
-                            } Download failed"
-                        )
-                        if (notifi) {
-                            withContext(Dispatchers.Main) {
-                                notificationManager.notify(NOTIFICATION_ID, builder.build())
-                            }
-                        }
-                        snackString("${getTaskName(task.title, task.episode)} Download failed")
-                        downloadsManager.removeDownload(
-                            DownloadedType(
-                                task.title,
-                                task.episode,
-                                MediaType.ANIME
-                            ),
-                            false
-                        ) {}
-                        Injekt.get<CrashlyticsInterface>().logException(
-                            Exception(
-                                "Anime Download failed:" +
-                                        " ${getTaskName(task.title, task.episode)}" +
-                                        " url: ${task.video.file.url}" +
-                                        " title: ${task.title}" +
-                                        " episode: ${task.episode}"
-                            )
-                        )
-                        currentTasks.removeAll { it.getTaskName() == task.getTaskName() }
-                        broadcastDownloadFailed(task.episode, task.sourceMedia?.id)
-                        return@withContext
-                    }
-                    if (task.cancelled) return@withContext
-                    completeDownload(task, notifi)
-                } else throw Exception("Download failed")
+                val outputFile = prepareOutputFile(task, outputDir)
+                executeFfmpegDownload(task, outputFile, baseOutputDir, notifi)
 
             } catch (e: kotlinx.coroutines.CancellationException) {
                 task.cancelled = true
                 Logger.log("Download cancelled: ${task.getTaskName()}")
                 throw e
             } catch (e: Exception) {
-                if (task.cancelled || e.message?.contains("Coroutine was cancelled") == true) {
-                    task.cancelled = true
-                    Logger.log("Download cancelled: ${task.getTaskName()}")
-                } else {
-                    Logger.log("Exception while downloading file: ${e.message}")
-                    snackString("Exception while downloading file: ${e.message}")
-                    e.printStackTrace()
-                    Injekt.get<CrashlyticsInterface>().logException(e)
-                    if (!task.cancelled) {
-                        broadcastDownloadFailed(task.episode, task.sourceMedia?.id)
-                    }
-                }
+                handleDownloadException(task, e)
             } finally {
-                // Stop orphan engine work after user cancel
-                if (task.cancelled && task.sessionId != -1L) {
-                    runCatching { ffExtension?.cancelDownload(task.sessionId) }
-                }
-                task.sourceMedia?.id?.let { mediaId ->
-                    AnimeDownloader.stopDownload(mediaId, task.episode)
-                }
-                currentTasks.removeAll { it.getTaskName() == task.getTaskName() }
-                AnimeServiceDataSingleton.progress.remove(task.getTaskName())
+                cleanupTask(task)
             }
         }
     }
 
-    private suspend fun completeDownload(task: AnimeDownloadTask, notifi: Boolean) {
+    private suspend fun checkWifiRestricted(task: AnimeDownloadTask): Boolean {
+        if (PrefManager.getVal<Boolean>(PrefName.DownloadWifiOnly) && !ani.dantotsu.isWifiConnected(this@AnimeDownloaderService)) {
+            task.sourceMedia?.id?.let { mediaId ->
+                broadcastDownloadFailed(task.episode, mediaId)
+            }
+            withContext(Dispatchers.Main) {
+                snackString(getString(R.string.download_wifi_only_warning))
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun checkNotificationPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this@AnimeDownloaderService,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private suspend fun updateInitialNotification(task: AnimeDownloadTask, notifi: Boolean) {
+        builder.setContentText("Downloading ${getTaskName(task.title, task.episode)}")
+        if (notifi) {
+            withContext(Dispatchers.Main) {
+                notificationManager.notify(NOTIFICATION_ID, builder.build())
+            }
+        }
+    }
+
+    private fun prepareOutputFile(
+        task: AnimeDownloadTask,
+        outputDir: androidx.documentfile.provider.DocumentFile
+    ): androidx.documentfile.provider.DocumentFile {
+        val extension = ffExtension!!.getFileExtension()
+        outputDir.findFile("${task.getTaskName().findValidName()}.${extension.first}")?.delete()
+        return outputDir.createFile(extension.second, "${task.getTaskName()}.${extension.first}")
+            ?: throw Exception("Failed to create output file")
+    }
+
+    private fun ensureUserAgentHeader(task: AnimeDownloadTask) {
+        val headers = task.video.file.headers
+        if (!headers.containsKey("User-Agent") && !headers.containsKey("user-agent")) {
+            val newHeaders = headers.toMutableMap()
+            newHeaders["User-Agent"] = defaultHeaders["User-Agent"]!!
+            task.video.file.headers = newHeaders
+        }
+    }
+
+    private fun publishFfmpegProgress(
+        task: AnimeDownloadTask,
+        outputFile: androidx.documentfile.provider.DocumentFile,
+        percent: java.util.concurrent.atomic.AtomicInteger,
+        lastPublishedPercent: java.util.concurrent.atomic.AtomicInteger,
+        ffTask: Long,
+        notifi: Boolean,
+        force: Boolean = false
+    ) {
+        if (task.cancelled) return
+        val p = percent.get().coerceIn(0, 99)
+        if (!force && p == lastPublishedPercent.get()) return
+        lastPublishedPercent.set(p)
+        AnimeServiceDataSingleton.progress[task.getTaskName()] = p
+        builder.setProgress(100, p, false)
+        builder.setContentText("${getTaskName(task.title, task.episode)} — $p%")
+        val sessionId = ffTask
+        val addonDownloaded = if (sessionId != -1L) ffExtension!!.getDownloadedBytes(sessionId) else -1L
+        val addonEstimated = if (sessionId != -1L) ffExtension!!.getEstimatedTotalBytes(sessionId) else -1L
+        val downloadedBytes = if (addonDownloaded > 0L) addonDownloaded else outputFile.length()
+        val estimatedTotalBytes = if (addonEstimated > 0L) addonEstimated else SizeFormatter.estimateTotalBytesByPercent(downloadedBytes, p)
+        broadcastDownloadProgress(task.episode, p, task.sourceMedia?.id, downloadedBytes, estimatedTotalBytes)
+        if (notifi) {
+            try {
+                notificationManager.notify(NOTIFICATION_ID, builder.build())
+            } catch (_: SecurityException) {
+            }
+        }
+    }
+
+    private suspend fun waitForFfmpegCompletion(
+        task: AnimeDownloadTask,
+        ffTask: Long,
+        notifi: Boolean
+    ): Boolean {
+        while (!task.cancelled && ffExtension!!.getState(ffTask) != "COMPLETED") {
+            if (ffExtension.getState(ffTask) == "FAILED") {
+                handleFfmpegFailed(task, ffTask, notifi)
+                return false
+            }
+            kotlinx.coroutines.delay(300.milliseconds)
+        }
+        if (task.cancelled) {
+            ffExtension!!.cancelDownload(ffTask)
+            return false
+        }
+        return true
+    }
+
+    private suspend fun finalizeFfmpegDownload(
+        task: AnimeDownloadTask,
+        ffTask: Long,
+        notifi: Boolean
+    ) {
+        if (ffExtension!!.getState(ffTask) == "COMPLETED") {
+            if (ffExtension.hadError(ffTask)) {
+                handleFfmpegHadError(task, ffTask, notifi)
+                return
+            }
+            completeDownload(task, notifi)
+        } else {
+            throw Exception("Download failed")
+        }
+    }
+
+    private suspend fun kotlinx.coroutines.CoroutineScope.executeFfmpegDownload(
+        task: AnimeDownloadTask,
+        outputFile: androidx.documentfile.provider.DocumentFile,
+        baseOutputDir: androidx.documentfile.provider.DocumentFile,
+        notifi: Boolean
+    ) {
+        val percent = java.util.concurrent.atomic.AtomicInteger(0)
+        val lastPublishedPercent = java.util.concurrent.atomic.AtomicInteger(-1)
+        val path = ffExtension!!.setDownloadPath(this@AnimeDownloaderService, outputFile.uri)
+        ensureUserAgentHeader(task)
+        if (task.cancelled) return
+
+        var ffTask = -1L
+        ffTask = ffExtension.executeFFMpeg(
+            task.video.file.url,
+            path,
+            task.video.file.headers,
+            task.subtitle,
+            task.audio,
+        ) {
+            if (task.cancelled || it <= 0) return@executeFFMpeg
+            percent.set((it / 1000.0).toInt().coerceIn(0, 99))
+            publishFfmpegProgress(task, outputFile, percent, lastPublishedPercent, ffTask, notifi, false)
+        }
+        task.sessionId = ffTask
+        if (task.cancelled) {
+            ffExtension.cancelDownload(ffTask)
+            return
+        }
+        currentTasks.find { it.getTaskName() == task.getTaskName() }?.sessionId = ffTask
+        saveMediaInfo(task, baseOutputDir)
+
+        if (!waitForFfmpegCompletion(task, ffTask, notifi)) return
+        publishFfmpegProgress(task, outputFile, percent, lastPublishedPercent, ffTask, notifi, true)
+        finalizeFfmpegDownload(task, ffTask, notifi)
+    }
+
+    private suspend fun handleFfmpegFailed(task: AnimeDownloadTask, ffTask: Long, notifi: Boolean) {
+        Logger.log("Download failed")
+        builder.setContentText("${getTaskName(task.title, task.episode)} Download failed")
+        if (notifi) {
+            withContext(Dispatchers.Main) {
+                notificationManager.notify(NOTIFICATION_ID, builder.build())
+            }
+        }
+        toast("${getTaskName(task.title, task.episode)} Download failed")
+        Logger.log("Download failed: ${ffExtension!!.getStackTrace(ffTask)}")
+        downloadsManager.removeDownload(DownloadedType(task.title, task.episode, MediaType.ANIME), false) {}
+        Injekt.get<CrashlyticsInterface>().logException(
+            Exception("Anime Download failed: ${getTaskName(task.title, task.episode)} url: ${task.video.file.url} title: ${task.title} episode: ${task.episode}")
+        )
+        currentTasks.removeAll { it.getTaskName() == task.getTaskName() }
+        broadcastDownloadFailed(task.episode, task.sourceMedia?.id)
+    }
+
+    private suspend fun handleFfmpegHadError(task: AnimeDownloadTask, ffTask: Long, notifi: Boolean) {
+        Logger.log("Download failed")
+        builder.setContentText("${getTaskName(task.title, task.episode)} Download failed")
+        if (notifi) {
+            withContext(Dispatchers.Main) {
+                notificationManager.notify(NOTIFICATION_ID, builder.build())
+            }
+        }
+        snackString("${getTaskName(task.title, task.episode)} Download failed")
+        downloadsManager.removeDownload(DownloadedType(task.title, task.episode, MediaType.ANIME), false) {}
+        Injekt.get<CrashlyticsInterface>().logException(
+            Exception("Anime Download failed: ${getTaskName(task.title, task.episode)} url: ${task.video.file.url} title: ${task.title} episode: ${task.episode}")
+        )
+        currentTasks.removeAll { it.getTaskName() == task.getTaskName() }
+        broadcastDownloadFailed(task.episode, task.sourceMedia?.id)
+    }
+
+    private fun handleDownloadException(task: AnimeDownloadTask, e: Exception) {
+        if (task.cancelled || e.message?.contains("Coroutine was cancelled") == true) {
+            task.cancelled = true
+            Logger.log("Download cancelled: ${task.getTaskName()}")
+        } else {
+            Logger.log("Exception while downloading file: ${e.message}")
+            snackString("Exception while downloading file: ${e.message}")
+            e.printStackTrace()
+            Injekt.get<CrashlyticsInterface>().logException(e)
+            if (!task.cancelled) {
+                broadcastDownloadFailed(task.episode, task.sourceMedia?.id)
+            }
+        }
+    }
+
+    private fun cleanupTask(task: AnimeDownloadTask) {
+        if (task.cancelled && task.sessionId != -1L) {
+            runCatching { ffExtension?.cancelDownload(task.sessionId) }
+        }
+        task.sourceMedia?.id?.let { mediaId ->
+            AnimeDownloader.stopDownload(mediaId, task.episode)
+        }
+        currentTasks.removeAll { it.getTaskName() == task.getTaskName() }
+        AnimeServiceDataSingleton.progress.remove(task.getTaskName())
+    }    private suspend fun completeDownload(task: AnimeDownloadTask, notifi: Boolean) {
         Logger.log("Download completed")
         builder.setContentText("${getTaskName(task.title, task.episode)} Download completed")
         if (notifi) {
@@ -600,34 +555,31 @@ class AnimeDownloaderService : Service() {
 
     private fun CoroutineScope.saveMediaInfo(task: AnimeDownloadTask, directory: DocumentFile) {
         launch(Dispatchers.IO) {
-            try {
-                directory.findFile("media.json")?.forceDelete(this@AnimeDownloaderService)
-                val file = directory.createFile("application/json", "media.json")
-                    ?: return@launch
-                val episodeDirectory =
-                    getSubDirectory(
-                        this@AnimeDownloaderService,
-                        MediaType.ANIME,
-                        false,
-                        task.title,
-                        task.episode
-                    )
-                        ?: return@launch
+            mediaInfoMutex.withLock {
+                try {
+                    val episodeDirectory =
+                        getSubDirectory(
+                            this@AnimeDownloaderService,
+                            MediaType.ANIME,
+                            false,
+                            task.title,
+                            task.episode
+                        )
+                            ?: return@withLock
 
-                val gson = GsonBuilder()
-                    .registerTypeAdapter(SChapter::class.java, InstanceCreator<SChapter> {
-                        SChapterImpl() // Provide an instance of SChapterImpl
-                    })
-                    .registerTypeAdapter(SAnime::class.java, InstanceCreator<SAnime> {
-                        SAnimeImpl() // Provide an instance of SAnimeImpl
-                    })
-                    .registerTypeAdapter(SEpisode::class.java, InstanceCreator<SEpisode> {
-                        SEpisodeImpl() // Provide an instance of SEpisodeImpl
-                    })
-                    .create()
-                val mediaJson = gson.toJson(task.sourceMedia)
-                val media = gson.fromJson(mediaJson, Media::class.java)
-                if (media != null) {
+                    val gson = GsonBuilder()
+                        .registerTypeAdapter(SChapter::class.java, InstanceCreator<SChapter> {
+                            SChapterImpl() // Provide an instance of SChapterImpl
+                        })
+                        .registerTypeAdapter(SAnime::class.java, InstanceCreator<SAnime> {
+                            SAnimeImpl() // Provide an instance of SAnimeImpl
+                        })
+                        .registerTypeAdapter(SEpisode::class.java, InstanceCreator<SEpisode> {
+                            SEpisodeImpl() // Provide an instance of SEpisodeImpl
+                        })
+                        .create()
+                    val mediaJson = gson.toJson(task.sourceMedia)
+                    val media = gson.fromJson(mediaJson, Media::class.java) ?: return@withLock
                     media.cover = media.cover?.let {
                         ensureImage(it, directory, "cover.jpg")
                     }
@@ -645,25 +597,16 @@ class AnimeDownloaderService : Service() {
                     }
 
                     val jsonString = gson.toJson(media)
-                    withContext(Dispatchers.Main) {
-                        try {
-                            file.openOutputStream(this@AnimeDownloaderService, false).use { output ->
-                                if (output == null) throw Exception("Output stream is null")
-                                output.write(jsonString.toByteArray())
-                            }
-                        } catch (e: android.system.ErrnoException) {
-                            e.printStackTrace()
-                            Toast.makeText(
-                                this@AnimeDownloaderService,
-                                "Error while saving: ${e.localizedMessage}",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                    }
+                    directory.findFile("media.json")?.forceDelete(this@AnimeDownloaderService)
+                    val file = directory.createFile("application/json", "media.json")
+                        ?: throw IllegalStateException("Failed to create media.json")
+                    file.openOutputStream(this@AnimeDownloaderService, false)?.use { output ->
+                        output.write(jsonString.toByteArray())
+                    } ?: throw IllegalStateException("Output stream is null")
+                } catch (e: Exception) {
+                    Logger.log("Failed to save media info: ${e.message}")
+                    e.printStackTrace()
                 }
-            } catch (e: Exception) {
-                Logger.log("Failed to save media info: ${e.message}")
-                e.printStackTrace()
             }
         }
     }
@@ -757,7 +700,6 @@ class AnimeDownloaderService : Service() {
     private fun sendAppBroadcast(intent: Intent) = sendBroadcast(intent.setPackage(packageName))
 
     private val cancelReceiver = object : BroadcastReceiver() {
-        @androidx.annotation.OptIn(UnstableApi::class)
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == ACTION_CANCEL_DOWNLOAD) {
                 val taskName = intent.getStringExtra(EXTRA_TASK_NAME)

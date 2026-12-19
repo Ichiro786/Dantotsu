@@ -1,5 +1,6 @@
 package ani.dantotsu.connections.mal
 
+import ani.dantotsu.util.Logger
 import ani.dantotsu.client
 import ani.dantotsu.connections.anilist.api.FuzzyDate
 import ani.dantotsu.settings.saving.PrefManager
@@ -54,7 +55,21 @@ class MALQueries {
             }
         }
 
-        return lastResponse ?: throw (lastException ?: Exception("Request failed after $maxAttempts attempts"))
+        return lastResponse ?: throw lastException ?: Exception("Request failed after $maxAttempts attempts")
+    }
+
+    /**
+     * The user's anime statistics as MAL sends them (num_items_watching, num_days, mean_score...).
+     * MAL's API has no manga statistics; the profile gets those from Jikan.
+     */
+    suspend fun getAnimeStatistics(): kotlinx.serialization.json.JsonObject? {
+        val headers = authHeader ?: return null
+        return tryWithSuspend {
+            val res = executeRequest { client.get("$apiUrl/users/@me?fields=anime_statistics", headers) }
+            if (res.code !in 200..299) return@tryWithSuspend null
+            (kotlinx.serialization.json.Json.parseToJsonElement(res.text) as? kotlinx.serialization.json.JsonObject)
+                ?.get("anime_statistics") as? kotlinx.serialization.json.JsonObject
+        }
     }
 
     suspend fun getUserData(): Boolean {
@@ -112,32 +127,35 @@ class MALQueries {
         status: String,
         rewatch: Int? = null,
         start: FuzzyDate? = null,
-        end: FuzzyDate? = null
+        end: FuzzyDate? = null,
+        clear: MalClears = MalClears(),
+        volumes: Int? = null,
+        comments: String? = null,
     ) {
         if (idMAL == null) return
         val headers = authHeader ?: return
-        val data = mutableMapOf("status" to convertStatus(isAnime, status))
-        if (progress != null)
-            data[if (isAnime) "num_watched_episodes" else "num_chapters_read"] = progress.toString()
-        data[if (isAnime) "is_rewatching" else "is_rereading"] = (status == "REPEATING").toString()
-        if (score != null)
-            data["score"] = Math.round(score / 10.0).coerceIn(0L, 10L).toString()
-        if (rewatch != null)
-            data[if (isAnime) "num_times_rewatched" else "num_times_reread"] = rewatch.toString()
-        if (start != null && !start.isEmpty())
-            data["start_date"] = start.toMALString()
-        if (end != null && !end.isEmpty())
-            data["finish_date"] = end.toMALString()
+        val data = buildMALStatusMap(isAnime, status, progress, score, rewatch, start, end).toMutableMap()
+        // An empty value clears the date on MAL; only dates the user cleared are sent empty, so a
+        // date MAL has and the editor never showed is left alone.
+        if (clear.start) data["start_date"] = ""
+        if (clear.end) data["finish_date"] = ""
+        if (volumes != null && !isAnime) data["num_volumes_read"] = volumes.toString()
+        if (comments != null) data["comments"] = comments
+        val url = "$apiUrl/${if (isAnime) "anime" else "manga"}/$idMAL/my_list_status"
         tryWithSuspend {
-            executeRequest {
-                client.put(
-                    "$apiUrl/${if (isAnime) "anime" else "manga"}/$idMAL/my_list_status",
-                    headers,
-                    data = data,
-                )
+            val res = executeRequest { client.put(url, headers, data = data) }
+            // If MAL ever refuses an empty date, the rest of the change still goes through.
+            if (res.code == 400 && (clear.start || clear.end)) {
+                Logger.log("MAL refused cleared dates for $idMAL: ${res.text.take(200)}")
+                executeRequest {
+                    client.put(url, headers, data = data.filterNot { (k, v) -> v.isEmpty() && k.endsWith("_date") })
+                }
             }
         }
     }
+
+    /** Which dates the user cleared in the editor, to clear on MAL too. */
+    data class MalClears(val start: Boolean = false, val end: Boolean = false)
 
     suspend fun deleteList(isAnime: Boolean, idMAL: Int?) {
         if (idMAL == null) return
@@ -192,7 +210,9 @@ class MALQueries {
         }
     }
 
-    private val rankingFields = "mean,status,media_type,num_episodes,num_chapters,main_picture,genres,my_list_status,start_date,start_season"
+    // Each kind asks only for its own fields.
+    private val rankingFields = "mean,status,media_type,num_episodes,main_picture,genres,my_list_status,start_date,start_season"
+    private val mangaRankingFields = "mean,status,media_type,num_chapters,num_volumes,main_picture,genres,my_list_status,start_date"
 
     suspend fun getAnimeRanking(
         rankingType: String = "all",
@@ -219,7 +239,7 @@ class MALQueries {
         return tryWithSuspend {
             executeRequest {
                 client.get(
-                    "$apiUrl/manga/ranking?ranking_type=$rankingType&limit=$limit&offset=$offset&fields=$rankingFields",
+                    "$apiUrl/manga/ranking?ranking_type=$rankingType&limit=$limit&offset=$offset&fields=$mangaRankingFields",
                     headers
                 )
             }.parsed<MalRankingResponse>()
@@ -253,7 +273,7 @@ class MALQueries {
         return tryWithSuspend {
             executeRequest {
                 client.get(
-                    "$apiUrl/manga?q=$encodedQuery&limit=$limit&offset=$offset&fields=$rankingFields",
+                    "$apiUrl/manga?q=$encodedQuery&limit=$limit&offset=$offset&fields=$mangaRankingFields",
                     headers
                 )
             }.parsed<MalRankingResponse>()
@@ -365,4 +385,29 @@ class MALQueries {
         }
         return allIds
     }
+    private fun buildMALStatusMap(
+        isAnime: Boolean,
+        status: String,
+        progress: Int?,
+        score: Int?,
+        rewatch: Int?,
+        start: FuzzyDate?,
+        end: FuzzyDate?
+    ): Map<String, String> {
+        val data = mutableMapOf("status" to convertStatus(isAnime, status))
+        if (progress != null)
+            data[if (isAnime) "num_watched_episodes" else "num_chapters_read"] = progress.toString()
+        data[if (isAnime) "is_rewatching" else "is_rereading"] = (status == "REPEATING").toString()
+        if (score != null)
+            data["score"] = Math.round(score / 10.0).coerceIn(0L, 10L).toString()
+        if (rewatch != null)
+            data[if (isAnime) "num_times_rewatched" else "num_times_reread"] = rewatch.toString()
+        if (start != null && !start.isEmpty())
+            data["start_date"] = start.toMALString()
+        if (end != null && !end.isEmpty())
+            data["finish_date"] = end.toMALString()
+
+        return data
+    }
+
 }

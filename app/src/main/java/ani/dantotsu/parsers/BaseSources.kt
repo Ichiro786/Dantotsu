@@ -43,7 +43,7 @@ abstract class WatchSources : BaseSources() {
                 }
             }
 
-            val res = parser.autoSearch(media) ?: return@tryWithSuspend (cached ?: mutableMapOf())
+            val res = parser.autoSearch(media) ?: return@tryWithSuspend cached ?: mutableMapOf()
             if (cached.isNullOrEmpty() && !invalidate && parser !is OfflineAnimeParser) {
                 cached = EpisodeStorage.loadEpisodes(sourceKey, res.link)
                 if (!cached.isNullOrEmpty()) {
@@ -78,7 +78,7 @@ abstract class WatchSources : BaseSources() {
         }
         tryWithSuspend(true) {
             parser.loadEpisodes(showLink, extra, actualAnime).forEach {
-                val key = if (it.sEpisode?.scanlator.isNullOrBlank()) it.number else "${it.number}-${it.sEpisode?.scanlator}"
+                val key = if (it.sEpisode?.scanlator.isNullOrBlank()) it.number else "${it.number}-${it.sEpisode.scanlator}"
                 map[key] = Episode(
                     it.number,
                     it.link,
@@ -86,8 +86,11 @@ abstract class WatchSources : BaseSources() {
                     it.description,
                     it.thumbnail,
                     it.isFiller,
+                    date = it.dateUpload,
                     extra = it.extra,
-                    sEpisode = it.sEpisode
+                    sEpisode = it.sEpisode,
+                    hasSub = it.hasSub,
+                    hasDub = it.hasDub,
                 )
             }
         }
@@ -131,7 +134,7 @@ abstract class MangaReadSources : BaseSources() {
                 }
             }
 
-            val res = parser.autoSearch(media) ?: return@tryWithSuspend (cached ?: mutableMapOf())
+            val res = parser.autoSearch(media) ?: return@tryWithSuspend cached ?: mutableMapOf()
             if (cached.isNullOrEmpty() && !invalidate && parser !is OfflineMangaParser) {
                 cached = ChapterStorage.loadChapters(sourceKey, res.link)
                 if (!cached.isNullOrEmpty()) {

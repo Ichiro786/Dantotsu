@@ -1,133 +1,143 @@
 package ani.dantotsu.media.anime
 
-import android.annotation.SuppressLint
-import android.os.Bundle
-import android.view.LayoutInflater
-import android.view.View
-import android.view.ViewGroup
-import androidx.annotation.OptIn
-import androidx.media3.common.C.TRACK_TYPE_AUDIO
-import androidx.media3.common.C.TrackType
-import androidx.media3.common.Tracks
-import androidx.media3.common.util.UnstableApi
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
-import ani.dantotsu.BottomSheetDialogFragment
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.Color
+import ani.dantotsu.ui.theme.padding
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import ani.dantotsu.R
-import ani.dantotsu.databinding.BottomSheetTrackGroupsBinding
-import ani.dantotsu.databinding.ItemSubtitleTextBinding
+import ani.dantotsu.media.anime.mpv.AudioTrack
+import ani.dantotsu.media.anime.mpv.VideoTrack
+import ani.dantotsu.ui.components.ComposeBottomSheetFragment
+import ani.dantotsu.ui.components.SheetSurface
+import ani.dantotsu.ui.theme.PoppinsFamily
 import java.util.Locale
 
-@OptIn(UnstableApi::class)
+/** Audio (and, when several exist, video) track picker for the fullscreen player. */
 class TrackGroupDialogFragment(
-    private var instance: ExoplayerView,
-    private var trackGroups: ArrayList<Tracks.Group>,
-    private var type: @TrackType Int,
-    private var overrideTrackNames: List<Pair<String, String>>? = null
-) : BottomSheetDialogFragment() {
-    private var _binding: BottomSheetTrackGroupsBinding? = null
-    private val binding get() = _binding!!
+    private var instance: MpvPlayerActivity,
+    private var audioTracks: List<AudioTrack>,
+    private var overrideTrackNames: List<Pair<String, String>>? = null,
+    private var videoTracks: List<VideoTrack> = emptyList()
+) : ComposeBottomSheetFragment() {
 
-    override fun onCreateView(
-        inflater: LayoutInflater,
-        container: ViewGroup?,
-        savedInstanceState: Bundle?
-    ): View {
-        _binding = BottomSheetTrackGroupsBinding.inflate(inflater, container, false)
-        return binding.root
+    override val opensOverImmersiveScreen = true
+
+    private sealed interface TrackRow {
+        data class Audio(val index: Int, val track: AudioTrack) : TrackRow
+        data class Video(val track: VideoTrack) : TrackRow
     }
 
-    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        super.onViewCreated(view, savedInstanceState)
+    @Composable
+    override fun Content() {
+        val title = if (videoTracks.size > 1 && audioTracks.size <= 1) {
+            "Video & Audio Tracks"
+        } else {
+            stringResource(R.string.audio_tracks)
+        }
+        val rows = buildList {
+            audioTracks.forEachIndexed { idx, track -> add(TrackRow.Audio(idx, track)) }
+            if (videoTracks.size > 1) videoTracks.forEach { add(TrackRow.Video(it)) }
+        }
+        val unknownTrack = { arg: String -> getString(R.string.unknown_track, arg) }
+        val disabled = stringResource(R.string.disabled_track)
 
-        if (type == TRACK_TYPE_AUDIO) binding.selectionTitle.text = getString(R.string.audio_tracks)
-        binding.subtitlesRecycler.layoutManager = LinearLayoutManager(requireContext())
-        binding.subtitlesRecycler.adapter = TrackGroupAdapter()
-    }
-
-    inner class TrackGroupAdapter : RecyclerView.Adapter<TrackGroupAdapter.StreamViewHolder>() {
-        inner class StreamViewHolder(val binding: ItemSubtitleTextBinding) :
-            RecyclerView.ViewHolder(binding.root)
-
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): StreamViewHolder =
-            StreamViewHolder(
-                ItemSubtitleTextBinding.inflate(
-                    LayoutInflater.from(parent.context),
-                    parent,
-                    false
+        SheetSurface(handle = false) {
+            androidx.compose.foundation.layout.Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    title,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center,
+                    style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.SemiBold, fontSize = 20.sp),
+                    modifier = Modifier.fillMaxWidth().padding(MaterialTheme.padding.medium),
                 )
-            )
-
-        @SuppressLint("SetTextI18n")
-        @OptIn(UnstableApi::class)
-        override fun onBindViewHolder(holder: StreamViewHolder, position: Int) {
-            val binding = holder.binding
-            trackGroups[position].let { trackGroup ->
-                if (overrideTrackNames?.getOrNull(
-                        position - (trackGroups.size - (overrideTrackNames?.size ?: 0))
-                    ) != null
-                ) {
-                    val pair =
-                        overrideTrackNames!![position - (trackGroups.size - overrideTrackNames!!.size)]
-                    binding.subtitleTitle.text =
-                        "[${pair.second}] ${pair.first}"
-                } else when (val language = trackGroup.getTrackFormat(0).language?.lowercase()) {
-                    null -> {
-                        val label = trackGroup.getTrackFormat(0).label
-                        binding.subtitleTitle.text =
-                            if (!label.isNullOrBlank()) label else getString(R.string.unknown_track, "Track $position")
-                    }
-
-                    "none" -> {
-                        binding.subtitleTitle.text = getString(R.string.disabled_track)
-                    }
-
-                    else -> {
-                        val format = trackGroup.getTrackFormat(0)
-                        val locale = if (language.contains("-")) {
-                            val parts = language.split("-")
-                            try {
-                                Locale(parts[0], parts[1])
-                            } catch (ignored: Exception) {
-                                null
-                            }
-                        } else {
-                            try {
-                                Locale(language)
-                            } catch (ignored: Exception) {
-                                null
+                rows.forEach { row ->
+                    when (row) {
+                        is TrackRow.Audio -> {
+                            val label = audioLabel(row.index, row.track, unknownTrack, disabled)
+                            TrackItem(label, row.track.isSelected) {
+                                dismiss()
+                                instance.selectAudioTrack(row.track.id)
                             }
                         }
-                        binding.subtitleTitle.text = locale?.let {
-                            val label = format.label
-                            if (!label.isNullOrBlank()) {
-                                "[${it.language}] $label"
-                            } else {
-                                "[${it.language}] ${it.displayName}"
+                        is TrackRow.Video -> {
+                            val resPart = row.track.resolution?.let { " ($it)" }.orEmpty()
+                            TrackItem("[Video] ${row.track.name}$resPart", row.track.isSelected) {
+                                dismiss()
+                                instance.selectVideoTrack(row.track.id)
                             }
-                        } ?: run {
-                            val label = format.label
-                            if (!label.isNullOrBlank()) label else getString(R.string.unknown_track, language)
                         }
                     }
-                }
-                if (trackGroup.isSelected) {
-                    val selected = "✔ ${binding.subtitleTitle.text}"
-                    binding.subtitleTitle.text = selected
-                }
-                binding.root.setOnClickListener {
-                    dismiss()
-                    instance.onSetTrackGroupOverride(trackGroup, type)
                 }
             }
         }
-
-        override fun getItemCount(): Int = trackGroups.size
     }
 
-    override fun onDestroyView() {
-        _binding?.subtitlesRecycler?.adapter = null
-        _binding = null
-        super.onDestroyView()
+    private fun audioLabel(position: Int, track: AudioTrack, unknown: (String) -> String, disabled: String): String {
+        val overridePair = overrideTrackNames?.getOrNull(
+            position - (audioTracks.size - (overrideTrackNames?.size ?: 0))
+        )
+        if (overridePair != null) return "[${overridePair.second}] ${overridePair.first}"
+        return when (val language = track.language?.lowercase()) {
+            null -> track.name.ifBlank { unknown("Track $position") }
+            "none" -> disabled
+            else -> {
+                val locale = try {
+                    if (language.contains("-")) {
+                        val parts = language.split("-")
+                        Locale(parts[0], parts[1])
+                    } else {
+                        Locale(language)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                locale?.let {
+                    if (track.name.isNotBlank() && track.name != "Track ${track.id}") {
+                        "[${it.language}] ${track.name}"
+                    } else {
+                        "[${it.language}] ${it.displayName}"
+                    }
+                } ?: track.name.ifBlank { unknown(language) }
+            }
+        }
+    }
+
+    @Composable
+    private fun TrackItem(label: String, selected: Boolean, onClick: () -> Unit) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFF424242) else Color.White,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).height(48.dp).clickable(onClick = onClick),
+        ) {
+            Box(Modifier.padding(horizontal = 16.dp), contentAlignment = Alignment.CenterStart) {
+                Text(
+                    if (selected) "✔ $label" else label,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(fontFamily = PoppinsFamily, fontWeight = FontWeight.Bold, fontSize = 16.sp),
+                )
+            }
+        }
     }
 }

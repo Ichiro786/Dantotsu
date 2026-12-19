@@ -17,7 +17,6 @@ import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.ConcatAdapter
-import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import ani.dantotsu.R
 import ani.dantotsu.Refresh
@@ -26,7 +25,6 @@ import ani.dantotsu.connections.anilist.AniMangaSearchResults
 import ani.dantotsu.connections.anilist.Anilist
 import ani.dantotsu.connections.anilist.AnilistAnimeViewModel
 import ani.dantotsu.connections.anilist.getUserId
-import ani.dantotsu.databinding.FragmentAnimeBinding
 import ani.dantotsu.media.CarouselLogoResolver
 import ani.dantotsu.media.MediaAdaptor
 import ani.dantotsu.media.ProgressAdapter
@@ -48,8 +46,8 @@ import kotlin.math.min
 
 
 class AnimeFragment : Fragment() {
-    private var _binding: FragmentAnimeBinding? = null
-    private val binding get() = _binding!!
+    private var host: HomeRecyclerHost? = null
+    private val binding get() = host!!
     private lateinit var animePageAdapter: AnimePageAdapter
 
     val model: AnilistAnimeViewModel by activityViewModels()
@@ -59,8 +57,8 @@ class AnimeFragment : Fragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        _binding = FragmentAnimeBinding.inflate(inflater, container, false)
-        return binding.root
+        host = HomeRecyclerHost(requireContext())
+        return binding.view
     }
 
     override fun onPause() {
@@ -72,7 +70,7 @@ class AnimeFragment : Fragment() {
         if (this::animePageAdapter.isInitialized) animePageAdapter.pauseTrending()
         super.onDestroyView()
         Refresh.activity.remove(this.hashCode())
-        _binding = null
+        host = null
     }
 
     @SuppressLint("NotifyDataSetChanged")
@@ -96,13 +94,13 @@ class AnimeFragment : Fragment() {
                 }
             }
         }
-        binding.animeRefresh.setSlingshotDistance(height + 128)
-        binding.animeRefresh.setProgressViewEndTarget(false, height + 128)
-        binding.animeRefresh.setOnRefreshListener {
+        binding.refresh.setSlingshotDistance(height + 128)
+        binding.refresh.setProgressViewEndTarget(false, height + 128)
+        binding.refresh.setOnRefreshListener {
             Refresh.activity[this.hashCode()]!!.postValue(true)
         }
 
-        binding.animePageRecyclerView.updatePaddingRelative(bottom = navBarHeight + 160f.px)
+        binding.recycler.updatePaddingRelative(bottom = navBarHeight + 160f.px)
 
         animePageAdapter = AnimePageAdapter()
 
@@ -121,29 +119,16 @@ class AnimeFragment : Fragment() {
         val popularAdaptor = MediaAdaptor(1, model.aniMangaSearchResults.results, requireActivity())
         val progressAdaptor = ProgressAdapter(searched = model.searched)
         val adapter = ConcatAdapter(animePageAdapter, popularAdaptor, progressAdaptor)
-        binding.animePageRecyclerView.adapter = adapter
-        val layout = LinearLayoutManager(requireContext())
-        binding.animePageRecyclerView.layoutManager = layout
+        binding.recycler.adapter = adapter
+        val layout = HomePageAdapterHelper.pageLayout(requireContext(), adapter)
+        binding.recycler.layoutManager = layout
+        ani.dantotsu.util.BounceEffect.apply(binding.recycler)
 
         var visible = false
-        fun animate() {
-            val start = if (visible) 0f else 1f
-            val end = if (!visible) 0f else 1f
-            ObjectAnimator.ofFloat(binding.animePageScrollTop, "scaleX", start, end).apply {
-                duration = 300
-                interpolator = OvershootInterpolator(2f)
-                start()
-            }
-            ObjectAnimator.ofFloat(binding.animePageScrollTop, "scaleY", start, end).apply {
-                duration = 300
-                interpolator = OvershootInterpolator(2f)
-                start()
-            }
-        }
 
-        binding.animePageScrollTop.setOnClickListener {
-            binding.animePageRecyclerView.scrollToPosition(4)
-            binding.animePageRecyclerView.smoothScrollToPosition(0)
+        binding.onScrollTop = {
+            binding.recycler.scrollToPosition(4)
+            binding.recycler.smoothScrollToPosition(0)
         }
 
         var oldIncludeList = true
@@ -160,31 +145,17 @@ class AnimeFragment : Fragment() {
 
         model.getPopular().observe(viewLifecycleOwner) {
             if (it != null) {
-                if (oldIncludeList == (it.onList != false)) {
-                    val prev = model.aniMangaSearchResults.results.size
-                    model.aniMangaSearchResults.results.addAll(it.results)
-                    popularAdaptor.notifyItemRangeInserted(prev, it.results.size)
-                } else {
-                    model.aniMangaSearchResults.results.addAll(it.results)
-                    popularAdaptor.notifyDataSetChanged()
-                    oldIncludeList = it.onList ?: true
-                }
-                model.aniMangaSearchResults.onList = it.onList
-                model.aniMangaSearchResults.hasNextPage = it.hasNextPage
-                model.aniMangaSearchResults.page = it.page
-                if (it.hasNextPage)
-                    progressAdaptor.bar?.visibility = View.VISIBLE
-                else {
-                    if (!PrefManager.getVal<Boolean>(PrefName.RescueMode)) {
-                        snackString(getString(R.string.jobless_message))
-                    }
-                    progressAdaptor.bar?.visibility = View.GONE
-                }
+                HomePageAdapterHelper.handlePopularResults(
+                    it, model.aniMangaSearchResults, popularAdaptor, progressAdaptor, oldIncludeList,
+                    { updated -> oldIncludeList = updated },
+                    { msg -> snackString(msg) },
+                    getString(R.string.jobless_message)
+                )
                 loading = false
             }
         }
 
-        binding.animePageRecyclerView.addOnScrollListener(object :
+        binding.recycler.addOnScrollListener(object :
             RecyclerView.OnScrollListener() {
             override fun onScrolled(v: RecyclerView, dx: Int, dy: Int) {
                 if (!v.canScrollVertically(1)) {
@@ -196,71 +167,22 @@ class AnimeFragment : Fragment() {
                     }
                 }
                 if (layout.findFirstVisibleItemPosition() > 1 && !visible) {
-                    binding.animePageScrollTop.visibility = View.VISIBLE
+                    binding.scrollTopShown = true
                     visible = true
-                    animate()
                 }
 
                 if (!v.canScrollVertically(-1)) {
                     visible = false
-                    animate()
                     scope.launch {
                         delay(300)
-                        binding.animePageScrollTop.visibility = View.GONE
+                        binding.scrollTopShown = false
                     }
                 }
 
                 super.onScrolled(v, dx, dy)
             }
         })
-        animePageAdapter.ready.observe(viewLifecycleOwner) { i ->
-            if (i) {
-                model.getUpdated().observe(viewLifecycleOwner) {
-                    if (it != null) {
-                        animePageAdapter.updateRecent(MediaAdaptor(0, it, requireActivity()), it)
-                    }
-                }
-                model.getMovies().observe(viewLifecycleOwner) {
-                    if (it != null) {
-                        animePageAdapter.updateMovies(MediaAdaptor(0, it, requireActivity()), it)
-                    }
-                }
-                model.getTopRated().observe(viewLifecycleOwner) {
-                    if (it != null) {
-                        animePageAdapter.updateTopRated(MediaAdaptor(0, it, requireActivity()), it)
-                    }
-                }
-                model.getMostFav().observe(viewLifecycleOwner) {
-                    if (it != null) {
-                        animePageAdapter.updateMostFav(MediaAdaptor(0, it, requireActivity()), it)
-                    }
-                }
-                if (animePageAdapter.trendingViewPager != null) {
-                    animePageAdapter.updateHeight()
-                    model.getTrending().observe(viewLifecycleOwner) {
-                        if (it != null) {
-                            if (PrefManager.getVal(PrefName.CarouselClearLogo)) {
-                                scope.launch(Dispatchers.IO) {
-                                    CarouselLogoResolver.preload(it)
-                                }
-                            }
-                            animePageAdapter.updateTrending(
-                                MediaAdaptor(
-                                    if (PrefManager.getVal(PrefName.SmallView)) 3 else 2,
-                                    it,
-                                    requireActivity(),
-                                    viewPager = animePageAdapter.trendingViewPager
-                                )
-                            )
-                            animePageAdapter.updateAvatar()
-                        }
-                    }
-                }
-                binding.animePageScrollTop.translationY =
-                    -(navBarHeight + (bottomBarOrNull?.height ?: 0) + (bottomBarOrNull?.marginBottom ?: 0)).toFloat()
-            }
-        }
-
+        setupAdapterReadyObserver()
 
         fun load() = scope.launch(Dispatchers.Main) {
             animePageAdapter.updateAvatar()
@@ -286,59 +208,111 @@ class AnimeFragment : Fragment() {
             true
         }
 
+        setupRefreshObserver(scope)
+    }
+
+    override fun onResume() {
+        if (!model.loaded) Refresh.activity[this.hashCode()]!!.postValue(true)
+        if (animePageAdapter.trendingViewPager != null) {
+            binding.view.requestApplyInsets()
+            binding.view.requestLayout()
+        }
+        if (this::animePageAdapter.isInitialized && host != null) {
+            animePageAdapter.updateNotificationCount()
+            animePageAdapter.resumeTrending()
+        }
+        super.onResume()
+    }
+    private fun setupAdapterReadyObserver() {
+        val scope = viewLifecycleOwner.lifecycleScope
+        animePageAdapter.ready.observe(viewLifecycleOwner) { i ->
+            if (i) {
+                model.getUpdated().observe(viewLifecycleOwner) {
+                    if (it != null) {
+                        animePageAdapter.updateRecent(MediaAdaptor(0, it, requireActivity()), it)
+                    }
+                }
+                model.getMovies().observe(viewLifecycleOwner) {
+                    if (it != null) {
+                        animePageAdapter.updateMovies(MediaAdaptor(0, it, requireActivity()), it)
+                    }
+                }
+                model.getTopRated().observe(viewLifecycleOwner) {
+                    if (it != null) {
+                        animePageAdapter.updateTopRated(MediaAdaptor(0, it, requireActivity()), it)
+                    }
+                }
+                model.getMostFav().observe(viewLifecycleOwner) {
+                    if (it != null) {
+                        animePageAdapter.updateMostFav(MediaAdaptor(0, it, requireActivity()), it)
+                    }
+                }
+                if (animePageAdapter.wantsTrending) {
+                    model.getTrending().observe(viewLifecycleOwner) {
+                        if (it != null) {
+                            if (PrefManager.getVal(PrefName.CarouselClearLogo)) {
+                                scope.launch(Dispatchers.IO) {
+                                    CarouselLogoResolver.preload(it)
+                                }
+                            }
+                            animePageAdapter.updateTrending(
+                                MediaAdaptor(
+                                    if (PrefManager.getVal(PrefName.SmallView)) 3 else 2,
+                                    it,
+                                    requireActivity(),
+                                    viewPager = animePageAdapter.trendingViewPager
+                                )
+                            )
+                            animePageAdapter.updateAvatar()
+                        }
+                    }
+                }
+                binding.scrollTopOffset =
+                    -(navBarHeight + (bottomBarOrNull?.height ?: 0) + (bottomBarOrNull?.marginBottom ?: 0)).toFloat()
+            }
+        }
+    }
+
+    private fun setupRefreshObserver(
+        scope: androidx.lifecycle.LifecycleCoroutineScope
+    ) {
+        fun load() = scope.launch(Dispatchers.Main) {
+            animePageAdapter.updateAvatar()
+        }
         var running = false
-        val live = Refresh.activity.getOrPut(this.hashCode()) { MutableLiveData(false) }
+        val live = Refresh.activity.getOrPut(this.hashCode()) { MutableLiveData(true) }
         live.observe(viewLifecycleOwner) {
             if (it && !running) {
                 running = true
                 scope.launch {
                     withContext(Dispatchers.IO) {
-                        val rescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
-                        if (rescueMode) {
+                        if (ani.dantotsu.connections.MediaServiceType.current() != ani.dantotsu.connections.MediaServiceType.ANILIST) {
                             withContext(Dispatchers.Main) { load() }
                         } else {
-                            Anilist.userid =
-                                PrefManager.getNullableVal<String>(PrefName.AnilistUserId, null)
-                                    ?.toIntOrNull()
                             if (Anilist.userid == null) {
-                                getUserId(context) {
-                                    load()
-                                }
-                            } else {
-                                getUserId(context) {
-                                    load()
-                                }
+                                Anilist.userid =
+                                    PrefManager.getNullableVal<String>(PrefName.AnilistUserId, null)
+                                        ?.toIntOrNull()
+                            }
+                            getUserId(context) {
+                                load()
                             }
                         }
                     }
-                    model.loaded = true
-                    if (_binding?.animeRefresh?.isRefreshing == true) {
-                        withContext(Dispatchers.Main) {
-                            model.aniMangaSearchResults.results.clear()
-                            popularAdaptor.notifyDataSetChanged()
-                        }
+                    val isPullToRefresh = host?.refresh?.isRefreshing == true
+                    val loadedOk = withContext(Dispatchers.IO) {
+                        model.loadAll(
+                            onList = PrefManager.getVal(PrefName.PopularAnimeList),
+                            forceRefresh = isPullToRefresh,
+                        )
                     }
-                    withContext(Dispatchers.IO) {
-                        model.loadAll(PrefManager.getVal(PrefName.PopularAnimeList))
-                    }
+                    model.loaded = loadedOk
                     live.postValue(false)
-                    _binding?.animeRefresh?.isRefreshing = false
+                    host?.refresh?.isRefreshing = false
                     running = false
                 }
             }
         }
     }
 
-    override fun onResume() {
-        if (!model.loaded) Refresh.activity[this.hashCode()]!!.postValue(true)
-        if (animePageAdapter.trendingViewPager != null) {
-            binding.root.requestApplyInsets()
-            binding.root.requestLayout()
-        }
-        if (this::animePageAdapter.isInitialized && _binding != null) {
-            animePageAdapter.updateNotificationCount()
-            animePageAdapter.resumeTrending()
-        }
-        super.onResume()
-    }
 }

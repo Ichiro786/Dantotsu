@@ -9,12 +9,16 @@ import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.extension.InstallStep
 import eu.kanade.tachiyomi.extension.anime.model.AnimeExtension
 import eu.kanade.tachiyomi.extension.anime.model.AnimeLoadResult
+import eu.kanade.tachiyomi.extension.model.ExtensionLoadError
+import eu.kanade.tachiyomi.extension.model.withFailure
+import eu.kanade.tachiyomi.extension.model.withoutPackage
 import eu.kanade.tachiyomi.extension.anime.model.AvailableAnimeSources
-import eu.kanade.tachiyomi.extension.api.ExtensionGithubApi
+import eu.kanade.tachiyomi.extension.anime.api.AnimeExtensionApi
 import eu.kanade.tachiyomi.extension.util.ExtensionInstallReceiver
 import eu.kanade.tachiyomi.extension.util.ExtensionInstaller
 import eu.kanade.tachiyomi.extension.util.ExtensionLoader
 import eu.kanade.tachiyomi.util.preference.plusAssign
+import eu.kanade.tachiyomi.util.system.getApplicationIcon
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -68,7 +72,7 @@ class AnimeExtensionManager(
     /**
      * API where all the available anime extensions can be found.
      */
-    private val api = ExtensionGithubApi()
+    private val api = AnimeExtensionApi()
 
     /**
      * The installer which installs, updates and uninstalls the anime extensions.
@@ -84,18 +88,14 @@ class AnimeExtensionManager(
     private var subLanguagesEnabledOnFirstRun = preferences.enabledLanguages().isSet()
 
     fun getAppIconForSource(sourceId: Long): Drawable? {
-        val pkgName =
-            _installedAnimeExtensionsFlow.value.find { ext -> ext.sources.any { it.id == sourceId } }?.pkgName
-        if (pkgName != null) {
-            return iconMap[pkgName]
-                ?: try {
-                    // private (.ext) extensions aren't installed packages
-                    context.packageManager.getApplicationIcon(pkgName).also { iconMap[pkgName] = it }
-                } catch (e: android.content.pm.PackageManager.NameNotFoundException) {
-                    null
-                }
-        }
-        return null
+        val extension = _installedAnimeExtensionsFlow.value
+            .find { ext -> ext.sources.any { it.id == sourceId } } ?: return null
+        iconMap[extension.pkgName]?.let { return it }
+        val icon = extension.icon
+            ?: context.getApplicationIcon(extension.pkgName)
+            ?: return null
+        iconMap[extension.pkgName] = icon
+        return icon
     }
 
     private val _availableAnimeExtensionsFlow =
@@ -115,6 +115,10 @@ class AnimeExtensionManager(
     private val _untrustedAnimeExtensionsFlow =
         MutableStateFlow(emptyList<AnimeExtension.Untrusted>())
     val untrustedExtensionsFlow = _untrustedAnimeExtensionsFlow.asStateFlow()
+
+    private val _failedAnimeExtensionsFlow =
+        MutableStateFlow(emptyList<ExtensionLoadError>())
+    val failedExtensionsFlow = _failedAnimeExtensionsFlow.asStateFlow()
 
     init {
         scope.launch {
@@ -136,6 +140,10 @@ class AnimeExtensionManager(
         _untrustedAnimeExtensionsFlow.value = animeextensions
             .filterIsInstance<AnimeLoadResult.Untrusted>()
             .map { it.extension }
+
+        _failedAnimeExtensionsFlow.value = animeextensions
+            .filterIsInstance<AnimeLoadResult.Error>()
+            .map { it.error }
 
         isInitialized = true
         _isInitializedFlow.value = true
@@ -317,6 +325,7 @@ class AnimeExtensionManager(
      * @param extension The anime extension to be registered.
      */
     private fun registerNewExtension(extension: AnimeExtension.Installed) {
+        _failedAnimeExtensionsFlow.value = _failedAnimeExtensionsFlow.value.withoutPackage(extension.pkgName)
         _installedAnimeExtensionsFlow.update { it + extension }
     }
 
@@ -327,6 +336,7 @@ class AnimeExtensionManager(
      * @param extension The anime extension to be registered.
      */
     private fun registerUpdatedExtension(extension: AnimeExtension.Installed) {
+        _failedAnimeExtensionsFlow.value = _failedAnimeExtensionsFlow.value.withoutPackage(extension.pkgName)
         _installedAnimeExtensionsFlow.update { installed ->
             val mutInstalledAnimeExtensions = installed.toMutableList()
             val index = mutInstalledAnimeExtensions.indexOfFirst { it.pkgName == extension.pkgName }
@@ -348,6 +358,7 @@ class AnimeExtensionManager(
     private fun unregisterAnimeExtension(pkgName: String) {
         _installedAnimeExtensionsFlow.update { installed -> installed.filterNot { it.pkgName == pkgName } }
         _untrustedAnimeExtensionsFlow.update { untrusted -> untrusted.filterNot { it.pkgName == pkgName } }
+        _failedAnimeExtensionsFlow.value = _failedAnimeExtensionsFlow.value.withoutPackage(pkgName)
     }
 
     /**
@@ -367,6 +378,10 @@ class AnimeExtensionManager(
 
         override fun onExtensionUntrusted(extension: AnimeExtension.Untrusted) {
             _untrustedAnimeExtensionsFlow.update { it + extension }
+        }
+
+        override fun onExtensionLoadFailed(error: ExtensionLoadError) {
+            _failedAnimeExtensionsFlow.value = _failedAnimeExtensionsFlow.value.withFailure(error)
         }
 
         override fun onPackageUninstalled(pkgName: String) {

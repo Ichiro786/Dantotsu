@@ -135,7 +135,7 @@ class MangaCache {
     // second reader instance never falls back to loading without the source's client.
     private val maxEntries = 3000
     private val cache = LruCache<String, ImageData>(maxEntries)
-    private val cacheSizeKb = ((Runtime.getRuntime().maxMemory() / 1024) / 8).toInt().coerceIn(32 * 1024, 96 * 1024)
+    private val cacheSizeKb = (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceIn(32 * 1024, 96 * 1024)
     private class CachedBitmap(val bitmap: Bitmap, val sizeKb: Int)
 
     private val bitmapCache = object : LruCache<String, CachedBitmap>(cacheSizeKb) {

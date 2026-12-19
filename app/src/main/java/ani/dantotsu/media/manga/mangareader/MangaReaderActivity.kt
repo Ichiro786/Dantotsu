@@ -1,5 +1,23 @@
 package ani.dantotsu.media.manga.mangareader
 
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import ani.dantotsu.ui.tv.isConfirmKey
+import ani.dantotsu.ui.tv.isFromRemote
+import ani.dantotsu.util.composeDialogView
 import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
 import android.content.Context
@@ -43,7 +61,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
-import com.google.android.material.slider.Slider
+import ani.dantotsu.ui.components.SliderHandle
 import ani.dantotsu.GesturesListener
 import ani.dantotsu.NoPaddingArrayAdapter
 import ani.dantotsu.R
@@ -54,7 +72,6 @@ import ani.dantotsu.connections.discord.RPCManager
 import ani.dantotsu.connections.discord.RPC
 import ani.dantotsu.connections.updateProgress
 import ani.dantotsu.currContext
-import ani.dantotsu.databinding.ActivityMangaReaderBinding
 import ani.dantotsu.dp
 import ani.dantotsu.hideSystemBarsExtendView
 import ani.dantotsu.isOnline
@@ -127,7 +144,7 @@ class MangaReaderActivity : AppCompatActivity() {
     private val pageSliderHandler = Handler(Looper.getMainLooper())
     private var pageSliderRunnable: Runnable? = null
 
-    private lateinit var binding: ActivityMangaReaderBinding
+    private lateinit var binding: MangaReaderViews
     private val model: MediaDetailsViewModel by viewModels()
     private val scope = lifecycleScope
 
@@ -198,9 +215,7 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun checkNotch() {
-        binding.mangaReaderTopLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-            topMargin = notchHeight ?: return@updateLayoutParams
-        }
+        binding.mangaReaderTopLayout.topMargin = notchHeight ?: return
     }
 
     private fun hideSystemBars() {
@@ -221,6 +236,9 @@ class MangaReaderActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        if (::chapter.isInitialized) {
+            updateDiscordPresence(chapter)
+        }
         if (defaultSettings.autoScroll && ::binding.isInitialized && defaultSettings.layout != PAGED) {
             autoScrollHelper.speed = defaultSettings.autoScrollSpeed
             autoScrollHelper.attach(binding.mangaReaderRecycler, defaultSettings.direction)
@@ -244,7 +262,7 @@ class MangaReaderActivity : AppCompatActivity() {
         mangaCache.clearBitmaps()
         goneHandler.removeCallbacksAndMessages(null)
         pageSliderHandler.removeCallbacksAndMessages(null)
-        RPCManager.clearPresence(this)
+        RPCManager.clearPresence(this, this)
         ani.dantotsu.widgets.continue_widget.ContinueWidget.updateReadingState(this, null, null, null, isExiting = true)
         if (::binding.isInitialized) {
             try {
@@ -326,13 +344,11 @@ class MangaReaderActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ThemeManager(this).applyTheme()
-        binding = ActivityMangaReaderBinding.inflate(layoutInflater)
+        binding = MangaReaderViews(this)
         setContentView(binding.root)
         binding.mangaReaderBack.setOnClickListener {
-            onBackPressedDispatcher.onBackPressed()
+            leaveReader()
         }
-
-
 
         defaultSettings = loadReaderSettings("reader_settings") ?: defaultSettings
 
@@ -344,98 +360,138 @@ class MangaReaderActivity : AppCompatActivity() {
         ignoreSavedState = false
         MangaImageFetcher.onPageCountChanged = pageCountListener
 
-        onBackPressedDispatcher.addCallback(this) {
-            if (!::media.isInitialized || media.manga == null) {
-                finish()
-                return@addCallback
-            }
-            val selectedChapter = media.manga?.selectedChapter
-            val chapterNum = selectedChapter?.number?.let { MediaNameAdapter.findChapterNumber(it) }
-            val chapter = (chapterNum?.minus(1L) ?: 0).toString()
-            if (chapter == "0.0" && PrefManager.getVal(PrefName.ChapterZeroReader)
-                // Not asking individually or incognito
-                && !showProgressDialog && !PrefManager.getVal<Boolean>(PrefName.Incognito)
-                // Not ...opted out ...already? Somehow?
-                && PrefManager.getCustomVal("${media.id}_save_progress", true)
-                //  Allowing Doujin updates or not one
-                && if (media.isAdult) PrefManager.getVal(PrefName.UpdateForHReader) else true
-            ) {
-                updateProgress(media, chapter)
-                finish()
-            } else {
-                progress { finish() }
-            }
-        }
+        setupOnBackPressed()
 
         controllerDuration = (PrefManager.getVal<Float>(PrefName.AnimationSpeed) * 200).toLong()
-
         hideSystemBars()
 
-        val pageSliderRunnable = Runnable {
+        setupPageSlider()
+
+        // Gone after process death: close instead of showing an empty reader.
+        if (!initializeMediaAndSettings() || !initializeChapters()) {
+            finish()
+            return
+        }
+
+        setupChapterSelector()
+        setupToolbarAndControls()
+        observeMangaChapter()
+
+        scope.launch(Dispatchers.IO) {
+            model.loadMangaChapterImages(
+                chapter,
+                media.selected!!
+            )
+        }
+    }
+
+    private fun shouldAutoSaveChapterZero(chapterStr: String): Boolean =
+        chapterStr == "0.0" &&
+                PrefManager.getVal<Boolean>(PrefName.ChapterZeroReader) &&
+                !showProgressDialog &&
+                !PrefManager.getVal<Boolean>(PrefName.Incognito) &&
+                PrefManager.getCustomVal("${media.id}_save_progress", true) &&
+                (!media.isAdult || PrefManager.getVal<Boolean>(PrefName.UpdateForHReader))
+
+    private fun setupOnBackPressed() {
+        onBackPressedDispatcher.addCallback(this) {
+            // with a remote, Back first puts the controls away
+            if (isContVisible && !window.decorView.isInTouchMode) handleController(false) else leaveReader()
+        }
+    }
+
+    private fun leaveReader() {
+        if (!::media.isInitialized || media.manga == null) {
+            finish()
+            return
+        }
+        val selectedChapter = media.manga?.selectedChapter
+        val chapterNum = selectedChapter?.number?.let { MediaNameAdapter.findChapterNumber(it) }
+        val chapterStr = (chapterNum?.minus(1L) ?: 0).toString()
+
+        if (shouldAutoSaveChapterZero(chapterStr)) {
+            updateProgress(media, chapterStr)
+            finish()
+        } else {
+            progress { finish() }
+        }
+    }
+
+    private fun pageSliderHide() {
+        pageSliderRunnable?.let {
+            pageSliderHandler.removeCallbacks(it)
+            pageSliderHandler.postDelayed(it, 3000)
+        }
+    }
+
+    private fun handleSliderPageChange(value: Int) {
+        sliding = true
+        if (webGpuReaderView != null && binding.mangaReaderWebGpuContainer.isVisible) {
+            // Debounced: each jump re-prioritises page loading, a drag shouldn't fire dozens.
+            pendingSeekPage = value
+            seekHandler.removeCallbacks(seekRunnable)
+            seekHandler.postDelayed(seekRunnable, SEEK_DEBOUNCE_MS)
+        } else if (defaultSettings.layout != PAGED) {
+            val pos = imageAdapter?.findPositionForPage(chapter, value)
+            if (pos != null && pos >= 0) {
+                binding.mangaReaderRecycler.scrollToPosition(pos)
+            } else {
+                val divisor = dualPage { 2 } ?: 1
+                binding.mangaReaderRecycler.scrollToPosition(
+                    ((value - 1) / divisor).coerceAtLeast(0)
+                )
+            }
+        } else {
+            val divisor = dualPage { 2 } ?: 1
+            if (defaultSettings.direction == CurrentReaderSettings.Directions.BOTTOM_TO_TOP) {
+                binding.mangaReaderPager.currentItem =
+                    (maxChapterPage.toInt() - value) / divisor
+            } else {
+                binding.mangaReaderPager.currentItem =
+                    (value - 1) / divisor
+            }
+        }
+        pageSliderHide()
+    }
+
+    private fun setupPageSlider() {
+        val sliderRunnable = Runnable {
             sliding = false
             handleController(false)
         }
-        this.pageSliderRunnable = pageSliderRunnable
-        fun pageSliderHide() {
-            pageSliderHandler.removeCallbacks(pageSliderRunnable)
-            pageSliderHandler.postDelayed(pageSliderRunnable, 3000)
-        }
+        this.pageSliderRunnable = sliderRunnable
 
         binding.mangaReaderSlider.addOnChangeListener { _, value, fromUser ->
             if (fromUser) {
-                sliding = true
-                if (webGpuReaderView != null && binding.mangaReaderWebGpuContainer.isVisible) {
-                    // Debounced: each jump re-prioritises page loading, a drag shouldn't fire dozens.
-                    pendingSeekPage = value.toInt()
-                    seekHandler.removeCallbacks(seekRunnable)
-                    seekHandler.postDelayed(seekRunnable, SEEK_DEBOUNCE_MS)
-                } else if (defaultSettings.layout != PAGED) {
-                    val pos = imageAdapter?.findPositionForPage(chapter, value.toInt())
-                    if (pos != null && pos >= 0) {
-                        binding.mangaReaderRecycler.scrollToPosition(pos)
-                    } else {
-                        binding.mangaReaderRecycler.scrollToPosition(
-                            ((value.toInt() - 1) / (dualPage { 2 } ?: 1)).coerceAtLeast(0)
-                        )
-                    }
-                } else {
-                    if (defaultSettings.direction == CurrentReaderSettings.Directions.BOTTOM_TO_TOP) {
-                        binding.mangaReaderPager.currentItem =
-                            (maxChapterPage.toInt() - value.toInt()) / (dualPage { 2 } ?: 1)
-                    } else {
-                        binding.mangaReaderPager.currentItem =
-                            (value.toInt() - 1) / (dualPage { 2 } ?: 1)
-                    }
-                }
-                pageSliderHide()
+                handleSliderPageChange(value.toInt())
             }
         }
 
-        binding.mangaReaderSlider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
-            override fun onStartTrackingTouch(slider: Slider) {}
-            override fun onStopTrackingTouch(slider: Slider) {
+        binding.mangaReaderSlider.addOnSliderTouchListener(object : SliderHandle.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: SliderHandle) {}
+            override fun onStopTrackingTouch(slider: SliderHandle) {
                 if (pendingSeekPage > 0) {
                     seekHandler.removeCallbacks(seekRunnable)
                     seekRunnable.run()
                 }
             }
         })
+    }
 
+    private fun initializeMediaAndSettings(): Boolean {
         val currentMedia = model.getMedia().value
-        media = if (currentMedia == null || currentMedia.manga == null)
+        media = if (currentMedia == null || currentMedia.manga == null) {
             try {
-                //(intent.getSerialized("media")) ?: return
-                // Gone after process death: close instead of showing an empty reader.
-                MediaSingleton.media ?: run { finish(); return }
+                MediaSingleton.media ?: return false
             } catch (e: Exception) {
                 logError(e)
-                finish()
-                return
+                return false
             } finally {
                 MediaSingleton.media = null
             }
-        else currentMedia
+        } else currentMedia
         model.setMedia(media)
+
         @Suppress("UNCHECKED_CAST")
         val list = (PrefManager.getNullableCustomVal(
             "continueMangaList",
@@ -444,21 +500,46 @@ class MangaReaderActivity : AppCompatActivity() {
         ) as List<Int>).toMutableList()
         if (list.contains(media.id)) list.remove(media.id)
         list.add(media.id)
-
         PrefManager.setCustomVal("continueMangaList", list)
-        if (PrefManager.getVal(PrefName.AutoDetectWebtoon) && media.countryOfOrigin != "JP") applyWebtoon(
-            defaultSettings
-        )
+
+        if (PrefManager.getVal(PrefName.AutoDetectWebtoon) && media.countryOfOrigin != "JP") {
+            applyWebtoon(defaultSettings)
+        }
         defaultSettings = loadReaderSettings("${media.id}_current_settings") ?: defaultSettings
+        return true
+    }
 
-        chapters = media.manga?.chapters ?: run { finish(); return }
-        chapter = media.manga?.selectedChapter?.uniqueNumber()?.let { chapters[it] }
-            ?: run { finish(); return }
+    private fun initializeChapters(): Boolean {
+        val mangaChapters = media.manga?.chapters ?: return false
+        val selectedKey = media.manga?.selectedChapter?.uniqueNumber() ?: return false
+        val initialChapter = mangaChapters[selectedKey] ?: return false
 
+        chapters = mangaChapters
+        chapter = initialChapter
+
+        initMangaReadSources()
+
+        binding.mangaReaderTitle.text = media.userPreferredName
+        chaptersArr = chapters.keys.toList()
+        currentChapterIndex = chaptersArr.indexOf(selectedKey)
+
+        chaptersTitleArr = arrayListOf()
+        chapters.forEach {
+            val ch = it.value
+            chaptersTitleArr.add(formatChapterTitle(ch.number, ch.title))
+        }
+
+        showProgressDialog = if (PrefManager.getVal(PrefName.AskIndividualReader)) {
+            PrefManager.getCustomVal("${media.id}_progressDialog", true)
+        } else false
+
+        return true
+    }
+
+    private fun initMangaReadSources() {
         model.mangaReadSources = if (media.isAdult) HMangaSources else MangaSources
         binding.mangaReaderSource.isVisible = PrefManager.getVal(PrefName.ShowSource)
         if (model.mangaReadSources!!.names.isEmpty()) {
-            //try to reload sources
             try {
                 val mangaSources = MangaSources
                 val scope = lifecycleScope
@@ -473,43 +554,26 @@ class MangaReaderActivity : AppCompatActivity() {
                 logError(e)
             }
         }
-        //check that index is not out of bounds (crash fix)
         if (media.selected!!.sourceIndex >= model.mangaReadSources!!.names.size) {
             media.selected!!.sourceIndex = 0
         }
         binding.mangaReaderSource.text =
             model.mangaReadSources!!.names[media.selected!!.sourceIndex]
+    }
 
-        binding.mangaReaderTitle.text = media.userPreferredName
+    private fun changeChapter(index: Int) {
+        // bitmaps only: the page -> source entries are still needed by the next reader
+        mangaCache.clearBitmaps()
+        // Same keys as everywhere else (chapter number / clean number); this used the
+        // "number-scanlator" key nothing reads, so the page was lost on a chapter switch.
+        persistCurrentPage()
+        val targetChapter = chapters[chaptersArr[index]] ?: return
+        ChapterLoaderDialog.newInstance(targetChapter).show(supportFragmentManager, "dialog")
+    }
 
-        chaptersArr = chapters.keys.toList()
-        currentChapterIndex = chaptersArr.indexOf(media.manga!!.selectedChapter!!.uniqueNumber())
-
-        chaptersTitleArr = arrayListOf()
-        chapters.forEach {
-            val chapter = it.value
-            chaptersTitleArr.add("${if (!chapter.title.isNullOrEmpty() && chapter.title != "null") "" else "Chapter "}${chapter.number}${if (!chapter.title.isNullOrEmpty() && chapter.title != "null") " : " + chapter.title else ""}")
-        }
-
-        showProgressDialog =
-            if (PrefManager.getVal(PrefName.AskIndividualReader)) PrefManager.getCustomVal(
-                "${media.id}_progressDialog",
-                true
-            ) else false
-
-        //Chapter Change
-        fun change(index: Int) {
-            mangaCache.clearBitmaps()
-            // Same keys as everywhere else (chapter number / clean number); this used the
-            // "number-scanlator" key nothing reads, so the page was lost on a chapter switch.
-            persistCurrentPage()
-            ChapterLoaderDialog.newInstance(chapters[chaptersArr[index]]!!)
-                .show(supportFragmentManager, "dialog")
-        }
-
-        //ChapterSelector
+    private fun setupChapterSelector() {
         binding.mangaReaderChapterSelect.adapter =
-            NoPaddingArrayAdapter(this, R.layout.item_dropdown, chaptersTitleArr)
+            NoPaddingArrayAdapter(this, chaptersTitleArr)
         binding.mangaReaderChapterSelect.setSelection(currentChapterIndex)
         binding.mangaReaderChapterSelect.onItemSelectedListener =
             object : AdapterView.OnItemSelectedListener {
@@ -520,69 +584,45 @@ class MangaReaderActivity : AppCompatActivity() {
                     p3: Long
                 ) {
                     if (position != currentChapterIndex) {
-                        if (defaultSettings.layout != PAGED) {
-                            val selectedChap = chapters[chaptersArr.getOrNull(position)]
-                            val pos = selectedChap?.let { imageAdapter?.findPositionForPage(it, 1) }
-                            if (pos != null && pos >= 0) {
-                                binding.mangaReaderRecycler.scrollToPosition(pos)
-                                return
-                            }
-                        }
-                        val currentNum = MediaNameAdapter.findChapterNumber(chapter.number)
-                        val targetChap = chapters[chaptersArr.getOrNull(position)]
-                        val targetNum = targetChap?.number?.let { MediaNameAdapter.findChapterNumber(it) }
-                        val isForward = if (targetNum != null && currentNum != null && targetNum != currentNum) {
-                            targetNum > currentNum
-                        } else {
-                            position > currentChapterIndex
-                        }
-                        if (isForward) {
-                            progress(true) { change(position) }
-                        } else {
-                            change(position)
-                        }
+                        onChapterSelectedFromDropdown(position)
                     }
                 }
 
                 override fun onNothingSelected(parent: AdapterView<*>) {}
             }
+    }
 
+    private fun onChapterSelectedFromDropdown(position: Int) {
+        if (defaultSettings.layout != PAGED) {
+            val selectedChap = chapters[chaptersArr.getOrNull(position)]
+            val pos = selectedChap?.let { imageAdapter?.findPositionForPage(it, 1) }
+            if (pos != null && pos >= 0) {
+                binding.mangaReaderRecycler.scrollToPosition(pos)
+                return
+            }
+        }
+        val currentNum = MediaNameAdapter.findChapterNumber(chapter.number)
+        val targetChap = chapters[chaptersArr.getOrNull(position)]
+        val targetNum = targetChap?.number?.let { MediaNameAdapter.findChapterNumber(it) }
+        val isForward = if (targetNum != null && currentNum != null && targetNum != currentNum) {
+            targetNum > currentNum
+        } else {
+            position > currentChapterIndex
+        }
+        if (isForward) {
+            progress(true) { changeChapter(position) }
+        } else {
+            changeChapter(position)
+        }
+    }
+
+    private fun setupToolbarAndControls() {
         binding.mangaReaderSettings.setSafeOnClickListener {
             ReaderSettingsDialogFragment.newInstance().show(supportFragmentManager, "settings")
         }
 
         binding.mangaReaderTranslate.setSafeOnClickListener {
-            if (!::chapter.isInitialized) return@setSafeOnClickListener
-            val chapImages = if (directionPagedBT) {
-                chapter.images().reversed()
-            } else {
-                chapter.images()
-            }
-            val pageIndex = (currentChapterPage.toInt() - 1).coerceIn(0, (chapImages.size - 1).coerceAtLeast(0))
-            val currentImage = chapImages.getOrNull(pageIndex)
-            if (currentImage != null) {
-                snackString(getString(R.string.translating_page))
-                scope.launch(Dispatchers.IO) {
-                    val loadedBitmap = loadBitmap(currentImage.url, emptyList<BitmapTransformation>(), currentImage)
-                    if (loadedBitmap != null) {
-                        val softwareBitmap = if (loadedBitmap.config == Bitmap.Config.HARDWARE) {
-                            loadedBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                        } else {
-                            loadedBitmap
-                        }
-                        withContext(Dispatchers.Main) {
-                            ani.dantotsu.media.manga.mangareader.ocr.OcrTranslationBottomSheet.newInstance(softwareBitmap)
-                                .show(supportFragmentManager, "ocr_translate")
-                        }
-                    } else {
-                        withContext(Dispatchers.Main) {
-                            snackString(getString(R.string.error_loading_data, "page image"))
-                        }
-                    }
-                }
-            } else {
-                snackString(getString(R.string.error_loading_data, "current page"))
-            }
+            handlePageTranslation()
         }
 
         binding.autoScrollPlayPause.setOnClickListener {
@@ -604,31 +644,66 @@ class MangaReaderActivity : AppCompatActivity() {
             snackString("${newSpeed}x")
         }
 
-        //Next Chapter
         binding.mangaReaderNextChap.setOnClickListener {
             binding.mangaReaderNextChapter.performClick()
         }
         binding.mangaReaderNextChapter.setOnClickListener {
             if (chaptersArr.size > currentChapterIndex + 1) {
                 progress(true) {
-                    change(currentChapterIndex + 1)
+                    changeChapter(currentChapterIndex + 1)
                 }
             } else {
                 snackString(getString(R.string.next_chapter_not_found))
             }
         }
-        //Prev Chapter
+
         binding.mangaReaderPrevChap.setOnClickListener {
             binding.mangaReaderPreviousChapter.performClick()
         }
         binding.mangaReaderPreviousChapter.setOnClickListener {
             if (currentChapterIndex > 0) {
-                change(currentChapterIndex - 1)
+                changeChapter(currentChapterIndex - 1)
             } else {
                 snackString(getString(R.string.first_chapter))
             }
         }
+    }
 
+    private fun handlePageTranslation() {
+        if (!::chapter.isInitialized) return
+        val chapImages = if (directionPagedBT) {
+            chapter.images().reversed()
+        } else {
+            chapter.images()
+        }
+        val pageIndex = (currentChapterPage.toInt() - 1).coerceIn(0, (chapImages.size - 1).coerceAtLeast(0))
+        val currentImage = chapImages.getOrNull(pageIndex)
+        if (currentImage != null) {
+            snackString(getString(R.string.translating_page))
+            scope.launch(Dispatchers.IO) {
+                val loadedBitmap = loadBitmap(currentImage.url, emptyList<BitmapTransformation>(), currentImage)
+                if (loadedBitmap != null) {
+                    val softwareBitmap = if (loadedBitmap.config == Bitmap.Config.HARDWARE) {
+                        loadedBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                    } else {
+                        loadedBitmap
+                    }
+                    withContext(Dispatchers.Main) {
+                        ani.dantotsu.media.manga.mangareader.ocr.OcrTranslationBottomSheet.newInstance(softwareBitmap)
+                            .show(supportFragmentManager, "ocr_translate")
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        snackString(getString(R.string.error_loading_data, "page image"))
+                    }
+                }
+            }
+        } else {
+            snackString(getString(R.string.error_loading_data, "current page"))
+        }
+    }
+
+    private fun observeMangaChapter() {
         model.getMangaChapter().observe(this) { posted ->
             // Recreated (rotation, process kept): continue in the chapter that was on screen, which
             // continuous reading may have moved past the last explicitly opened one.
@@ -652,45 +727,50 @@ class MangaReaderActivity : AppCompatActivity() {
                     chaptersTitleArr.getOrNull(currentChapterIndex - 1) ?: ""
                 applySettings(rebindReader = true)
                 checkSmartDownloadManga(chap)
-                val context = this
-                val offline: Boolean = PrefManager.getVal(PrefName.OfflineMode)
-                val incognito: Boolean = PrefManager.getVal(PrefName.Incognito)
-                val rpcenabled: Boolean = PrefManager.getVal(PrefName.rpcEnabled)
-                if (RPCManager.shouldSuppressForAdultMedia(media.isAdult)) {
-                    RPCManager.clearPresence(context)
-                } else if ((isOnline(context) && !offline) && Discord.token != null && !incognito && rpcenabled) {
-                    lifecycleScope.launch {
-                        val buttons = mutableListOf<RPC.Link>()
-                        buttons.add(RPC.Link("View Manga", "https://anilist.co/manga/${media.id}/"))
-                        media.idMAL?.let {
-                            buttons.add(RPC.Link("View on MyAnimeList", "https://myanimelist.net/manga/$it"))
-                        }
-                        val rpcData = RPC.Companion.RPCData(
-                            applicationId = Discord.application_Id,
-                            type = RPC.Type.WATCHING,
-                            activityName = media.userPreferredName,
-                            details = chap.title?.takeIf { it.isNotEmpty() }
-                                ?: getString(R.string.chapter_num, chap.number),
-                            state = "Chapter : ${chap.number}/${media.manga?.totalChapters ?: "??"}",
-                            largeImage = media.cover?.let { cover ->
-                                RPC.Link(
-                                    media.userPreferredName,
-                                    cover
-                                )
-                            },
-                            buttons = buttons
-                        )
-                        RPCManager.setPresence(context, rpcData)
-                    }
-                }
+                updateDiscordPresence(chap)
             }
         }
+    }
 
-        scope.launch(Dispatchers.IO) {
-            model.loadMangaChapterImages(
-                chapter,
-                media.selected!!
-            )
+    private fun updateDiscordPresence(chap: MangaChapter) {
+        val context = this
+        val offline: Boolean = PrefManager.getVal(PrefName.OfflineMode)
+        val incognito: Boolean = PrefManager.getVal(PrefName.Incognito)
+        val rpcenabled: Boolean = PrefManager.getVal(PrefName.rpcEnabled, true)
+        if (RPCManager.shouldSuppressForAdultMedia(media.isAdult)) {
+            RPCManager.clearPresence(context)
+        } else if (isOnline(context) && !offline && !incognito && rpcenabled) {
+            lifecycleScope.launch {
+                val buttons = mutableListOf<RPC.Link>()
+                // The AniList page when the title maps to one; Comick / MangaBaka titles otherwise link their own page.
+                (media.anilistId?.let { "https://anilist.co/manga/$it/" }
+                    ?: media.shareLink.takeIf { media.origin == "comick" || media.origin == "mangabaka" })
+                    ?.let { buttons.add(RPC.Link("View Manga", it)) }
+                media.idMAL?.let {
+                    buttons.add(RPC.Link("View on MyAnimeList", "https://myanimelist.net/manga/$it"))
+                }
+                val cleanChapNum = MediaNameAdapter.findChapterNumber(chap.number)?.let {
+                    if (it % 1f == 0f) it.toInt().toString() else it.toString()
+                } ?: chap.number.replace(Regex("^(?:chapter|ch\\.?)\\s*", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                    .ifEmpty { chap.number }
+                val rpcData = RPC.Companion.RPCData(
+                    applicationId = Discord.application_Id,
+                    type = RPC.Type.WATCHING,
+                    activityName = media.userPreferredName,
+                    details = chap.title?.takeIf { it.isNotEmpty() }
+                        ?: getString(R.string.chapter_num, cleanChapNum),
+                    state = "Chapter : $cleanChapNum/${media.manga?.totalChapters ?: "??"}",
+                    largeImage = media.cover?.let { cover ->
+                        RPC.Link(
+                            media.userPreferredName,
+                            cover
+                        )
+                    },
+                    buttons = buttons
+                )
+                RPCManager.setPresence(context, rpcData, context)
+            }
         }
     }
 
@@ -709,11 +789,7 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    fun applySettings(rebindReader: Boolean = false) {
-        val useWebGpu = defaultSettings.webGpuRenderer && WebGpuManager.isSupported(this)
-
-        saveReaderSettings("${media.id}_current_settings", defaultSettings)
+    private fun applyReaderWindowSettings() {
         hideSystemBars()
 
         //true colors
@@ -727,7 +803,73 @@ class MangaReaderActivity : AppCompatActivity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         binding.mangaReaderPager.unregisterOnPageChangeCallback(pageChangeCallback)
+    }
 
+    private fun resolveOrderedChapterImages(): List<ani.dantotsu.parsers.MangaImage> {
+        return if (directionPagedBT) chapter.images().reversed() else chapter.images()
+    }
+
+    private fun saveChapterMaxPage(totalCount: Long) {
+        maxChapterPage = totalCount
+        PrefManager.setCustomVal("${media.id}_${chapter.number}_max", maxChapterPage)
+        val cleanChapNum = MediaNameAdapter.findChapterNumber(chapter.number)?.let {
+            if (it % 1 == 0f) it.toInt().toString() else it.toString()
+        }
+        cleanChapNum?.let { PrefManager.setCustomVal("${media.id}_${it}_max", maxChapterPage) }
+    }
+
+    private fun setupImageAdapter() {
+        if (defaultSettings.webGpuRenderer && WebGpuManager.isSupported(this)) {
+            // The WebGPU reader loads its own pages: don't keep a classic adapter (and its
+            // page loads / bitmaps) alive behind it.
+            if (imageAdapter != null) {
+                imageAdapter = null
+                binding.mangaReaderRecycler.adapter = null
+                binding.mangaReaderPager.adapter = null
+            }
+            return
+        }
+        val nextChapter = if (defaultSettings.layout != PAGED) {
+            chaptersArr.getOrNull(currentChapterIndex + 1)?.let { chapters[it] }
+        } else null
+
+        val prevChapter = if (defaultSettings.layout != PAGED) {
+            chaptersArr.getOrNull(currentChapterIndex - 1)?.let { chapters[it] }
+        } else null
+
+        imageAdapter =
+            dualPage { DualPageAdapter(this, chapter, nextChapter, prevChapter) } ?: ImageAdapter(this, chapter, nextChapter, prevChapter)
+
+        if (defaultSettings.layout != PAGED) {
+            nextChapter?.let { preloadChapterAndAppend(it) }
+            prevChapter?.let { preloadChapterAndPrepend(it) }
+        }
+    }
+
+    private fun updatePageIndicators(totalCount: Long) {
+        if (totalCount > 1) {
+            binding.mangaReaderSlider.visibility = View.VISIBLE
+            binding.mangaReaderSlider.updateRangeAndValue(
+                to = maxChapterPage.toFloat(),
+                currentVal = currentChapterPage.toFloat(),
+                from = 1f
+            )
+        } else {
+            binding.mangaReaderSlider.visibility = View.GONE
+        }
+        binding.mangaReaderPageNumber.text =
+            if (defaultSettings.hidePageNumbers) "" else "${currentChapterPage}/$maxChapterPage"
+
+        ani.dantotsu.widgets.continue_widget.ContinueWidget.updateReadingState(
+            this,
+            media.userPreferredName,
+            media.cover,
+            "Chapter ${chapter.number} (${currentChapterPage}/$maxChapterPage)",
+            isExiting = false
+        )
+    }
+
+    private fun setupChapterImagesAndAdapter(): List<ani.dantotsu.parsers.MangaImage>? {
         val chapterKey = chapter.uniqueNumber()
         if (restoredPage > 0 && chapterKey == restoredChapterKeyForPage) {
             currentChapterPage = restoredPage
@@ -738,76 +880,33 @@ class MangaReaderActivity : AppCompatActivity() {
             currentChapterPage = PrefManager.getCustomVal("${media.id}_${chapter.number}", 1L)
         }
         appliedChapterKey = chapterKey
-
-        val chapImages = if (directionPagedBT) {
-            chapter.images().reversed()
-        } else {
-            chapter.images()
-        }
+        val chapImages = resolveOrderedChapterImages()
 
         maxChapterPage = 0
         if (chapImages.isNotEmpty()) {
-            maxChapterPage = chapImages.size.toLong()
-            PrefManager.setCustomVal("${media.id}_${chapter.number}_max", maxChapterPage)
-            val cleanChapNum = MediaNameAdapter.findChapterNumber(chapter.number)?.let {
-                if (it % 1 == 0f) it.toInt().toString() else it.toString()
-            }
-            cleanChapNum?.let { PrefManager.setCustomVal("${media.id}_${it}_max", maxChapterPage) }
-
-            val nextIndex = currentChapterIndex + 1
-            val nextChapter = if (defaultSettings.layout != PAGED) {
-                chaptersArr.getOrNull(nextIndex)?.let { chapters[it] }
-            } else null
-
-            val prevIndex = currentChapterIndex - 1
-            val prevChapter = if (defaultSettings.layout != PAGED) {
-                chaptersArr.getOrNull(prevIndex)?.let { chapters[it] }
-            } else null
-
-            if (!useWebGpu) {
-                imageAdapter =
-                    dualPage { DualPageAdapter(this, chapter, nextChapter, prevChapter) } ?: ImageAdapter(this, chapter, nextChapter, prevChapter)
-
-                if (defaultSettings.layout != PAGED && nextChapter != null) {
-                    preloadChapterAndAppend(nextChapter)
-                }
-                if (defaultSettings.layout != PAGED && prevChapter != null) {
-                    preloadChapterAndPrepend(prevChapter)
-                }
-            } else if (imageAdapter != null) {
-                // The WebGPU reader loads its own pages: don't keep a classic adapter (and its
-                // page loads / bitmaps) alive behind it.
-                imageAdapter = null
-                binding.mangaReaderRecycler.adapter = null
-                binding.mangaReaderPager.adapter = null
-            }
-
-            if (chapImages.size > 1) {
-                binding.mangaReaderSlider.visibility = View.VISIBLE
-                binding.mangaReaderSlider.updateRangeAndValue(
-                    to = maxChapterPage.toFloat(),
-                    currentVal = currentChapterPage.toFloat(),
-                    from = 1f
-                )
-            } else {
-                binding.mangaReaderSlider.visibility = View.GONE
-            }
-            binding.mangaReaderPageNumber.text =
-                if (defaultSettings.hidePageNumbers) "" else "${currentChapterPage}/$maxChapterPage"
-
-            ani.dantotsu.widgets.continue_widget.ContinueWidget.updateReadingState(
-                this,
-                media.userPreferredName,
-                media.cover,
-                "Chapter ${chapter.number} (${currentChapterPage}/$maxChapterPage)",
-                isExiting = false
-            )
-
+            saveChapterMaxPage(chapImages.size.toLong())
+            setupImageAdapter()
+            updatePageIndicators(chapImages.size.toLong())
         }
+        return chapImages
+    }
 
+    private fun attachActiveAutoScroll() {
+        val webGpu = webGpuReaderView
+        if (webGpu != null && defaultSettings.webGpuRenderer && WebGpuManager.isSupported(this)) {
+            autoScrollHelper.attach(defaultSettings.direction) { dx, dy ->
+                val isVertical = defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP
+                webGpu.autoScrollBy((if (isVertical) dy else dx).toFloat())
+            }
+        } else {
+            autoScrollHelper.attach(binding.mangaReaderRecycler, defaultSettings.direction)
+        }
+    }
+
+    private fun setupAutoScrollSettings() {
         if (defaultSettings.autoScroll && defaultSettings.layout != PAGED) {
             autoScrollHelper.speed = defaultSettings.autoScrollSpeed
-            autoScrollHelper.attach(binding.mangaReaderRecycler, defaultSettings.direction)
+            attachActiveAutoScroll()
             autoScrollHelper.stop()
             binding.mangaReaderAutoScrollPlayBar.isVisible = true
             binding.autoScrollPlayPause.setImageResource(R.drawable.ic_round_play_arrow_24)
@@ -815,6 +914,468 @@ class MangaReaderActivity : AppCompatActivity() {
             autoScrollHelper.stop()
             binding.mangaReaderAutoScrollPlayBar.isVisible = false
         }
+    }
+
+    private fun setupVerticalSwipeNavigation() {
+        binding.mangaReaderSwipy.vertical = true
+        binding.mangaReaderNextChap.text =
+            chaptersTitleArr.getOrNull(currentChapterIndex + 1) ?: ""
+        binding.mangaReaderPrevChap.text =
+            chaptersTitleArr.getOrNull(currentChapterIndex - 1) ?: ""
+
+        val isTopToBottom = defaultSettings.direction == TOP_TO_BOTTOM
+        val bottomIdx = if (isTopToBottom) currentChapterIndex + 1 else currentChapterIndex - 1
+        val topIdx = if (isTopToBottom) currentChapterIndex - 1 else currentChapterIndex + 1
+
+        binding.BottomSwipeText.text = chaptersTitleArr.getOrNull(bottomIdx) ?: getString(R.string.no_chapter)
+        binding.TopSwipeText.text = chaptersTitleArr.getOrNull(topIdx) ?: getString(R.string.no_chapter)
+
+        binding.mangaReaderSwipy.onTopSwiped = {
+            if (isTopToBottom) binding.mangaReaderPreviousChapter.performClick()
+            else binding.mangaReaderNextChapter.performClick()
+        }
+        binding.mangaReaderSwipy.onBottomSwiped = {
+            if (isTopToBottom) binding.mangaReaderNextChapter.performClick()
+            else binding.mangaReaderPreviousChapter.performClick()
+        }
+        binding.mangaReaderSwipy.topBeingSwiped = { value ->
+            binding.TopSwipeContainer.apply {
+                alpha = value
+                translationY = -height.dp * (1 - min(value, 1f))
+            }
+        }
+        binding.mangaReaderSwipy.bottomBeingSwiped = { value ->
+            binding.BottomSwipeContainer.apply {
+                alpha = value
+                translationY = height.dp * (1 - min(value, 1f))
+            }
+        }
+    }
+
+    private fun setupHorizontalSwipeNavigation() {
+        binding.mangaReaderSwipy.vertical = false
+        binding.mangaReaderNextChap.text =
+            chaptersTitleArr.getOrNull(currentChapterIndex + 1) ?: ""
+        binding.mangaReaderPrevChap.text =
+            chaptersTitleArr.getOrNull(currentChapterIndex - 1) ?: ""
+
+        val isRightToLeft = defaultSettings.direction == RIGHT_TO_LEFT
+        val leftIdx = if (isRightToLeft) currentChapterIndex + 1 else currentChapterIndex - 1
+        val rightIdx = if (isRightToLeft) currentChapterIndex - 1 else currentChapterIndex + 1
+
+        binding.LeftSwipeText.text = chaptersTitleArr.getOrNull(leftIdx) ?: getString(R.string.no_chapter)
+        binding.RightSwipeText.text = chaptersTitleArr.getOrNull(rightIdx) ?: getString(R.string.no_chapter)
+
+        binding.mangaReaderSwipy.onLeftSwiped = {
+            if (isRightToLeft) binding.mangaReaderNextChapter.performClick()
+            else binding.mangaReaderPreviousChapter.performClick()
+        }
+        binding.mangaReaderSwipy.onRightSwiped = {
+            if (isRightToLeft) binding.mangaReaderPreviousChapter.performClick()
+            else binding.mangaReaderNextChapter.performClick()
+        }
+        binding.mangaReaderSwipy.leftBeingSwiped = { value ->
+            binding.LeftSwipeContainer.apply {
+                alpha = value
+                translationX = -width.dp * (1 - min(value, 1f))
+            }
+        }
+        binding.mangaReaderSwipy.rightBeingSwiped = { value ->
+            binding.RightSwipeContainer.apply {
+                alpha = value
+                translationX = width.dp * (1 - min(value, 1f))
+            }
+        }
+    }
+
+    private fun setupSwipeNavigation() {
+        if (defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP) {
+            setupVerticalSwipeNavigation()
+        } else {
+            setupHorizontalSwipeNavigation()
+        }
+    }
+
+    private fun setupWebGpuRenderer(currentPage: Int, rebindReader: Boolean) {
+        binding.mangaReaderRecyclerContainer.visibility = View.GONE
+        binding.mangaReaderPager.visibility = View.GONE
+        binding.mangaReaderWebGpuContainer.visibility = View.VISIBLE
+        binding.mangaReaderSwipy.isEnabled = true
+
+        val isContinuous = defaultSettings.layout != PAGED
+        val isVertical = defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP
+        val isReversed = directionRLBT
+
+        val currentGpu = webGpuReaderView
+        var needsBind = rebindReader
+        if (currentGpu == null || currentGpu.isContinuous != isContinuous || currentGpu.isVertical != isVertical || currentGpu.isReversed != isReversed) {
+            needsBind = true
+            currentGpu?.destroy()
+            binding.mangaReaderWebGpuContainer.removeAllViews()
+            val newGpu = WebGpuReaderView(this, isContinuous = isContinuous, isVertical = isVertical, isReversed = isReversed)
+            binding.mangaReaderWebGpuContainer.addView(
+                newGpu.viewer,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            // M3E loading indicators drawn over pages that are still loading.
+            binding.mangaReaderWebGpuContainer.addView(
+                newGpu.loadingOverlay,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            webGpuReaderView = newGpu
+        }
+        binding.mangaReaderSwipy.child = webGpuReaderView?.viewer
+        binding.mangaReaderSwipy.canChildScrollCallback = { dir, vertical ->
+            webGpuReaderView?.canScrollInDirection(dir, vertical) ?: false
+        }
+        val gpu = webGpuReaderView
+        // Most settings (padding, controls, keep-screen-on, colours...) don't touch the pages:
+        // rebinding dropped every decoded page and re-downloaded them. Only a new chapter, a new
+        // viewer or a decode setting (crop borders) rebuilds the timeline.
+        if (gpu != null && (needsBind || !gpu.hasChapter(chapter) ||
+                gpu.boundCropBorders != defaultSettings.cropBorders)
+        ) {
+            gpu.bind(chapter, currentPage)
+        }
+
+        onVolumeUp = {
+            webGpuReaderView?.scrollUp()
+        }
+        onVolumeDown = {
+            webGpuReaderView?.scrollDown()
+        }
+        onVolumeUpLong = {
+            if (webGpuReaderView?.currentPosition == 0) {
+                if (isVertical) {
+                    binding.mangaReaderSwipy.onTopSwiped.invoke()
+                } else {
+                    if (isReversed) binding.mangaReaderSwipy.onRightSwiped.invoke() else binding.mangaReaderSwipy.onLeftSwiped.invoke()
+                }
+                true
+            } else false
+        }
+        onVolumeDownLong = {
+            val lastIndex = (maxChapterPage - 1).toInt()
+            if (webGpuReaderView?.currentPosition?.let { it >= lastIndex } == true) {
+                if (isVertical) {
+                    binding.mangaReaderSwipy.onBottomSwiped.invoke()
+                } else {
+                    if (isReversed) binding.mangaReaderSwipy.onLeftSwiped.invoke() else binding.mangaReaderSwipy.onRightSwiped.invoke()
+                }
+                true
+            } else false
+        }
+    }
+
+    private fun handleRecyclerLongClick(
+        e: MotionEvent,
+        chapImages: List<ani.dantotsu.parsers.MangaImage>?
+    ): Boolean {
+        val child = binding.mangaReaderRecycler.findChildViewUnder(e.x, e.y) ?: return false
+        val frameLayout = child as? GestureFrameLayout ?: return false
+        val pos = binding.mangaReaderRecycler.getChildAdapterPosition(child)
+        val onClosed: () -> Unit = { imageAdapter?.reloadPage(frameLayout, onlyIfNotShown = true) }
+        val callback: (ImageViewDialog) -> Unit = { dialog ->
+            imageAdapter?.reloadPage(frameLayout)
+            binding.mangaReaderRecycler.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            dialog.dismiss()
+        }
+        return when (val item = imageAdapter?.getItem(pos)) {
+            is ReaderItem.DualPage -> {
+                val pagePos = (item.pageNumber - 1).coerceAtLeast(0)
+                val nextPage = item.second
+                if (defaultSettings.direction != LEFT_TO_RIGHT && nextPage != null)
+                    onImageLongClicked(pagePos, nextPage, item.first, onClosed, callback)
+                else
+                    onImageLongClicked(pagePos, item.first, nextPage, onClosed, callback)
+            }
+            is ReaderItem.Page -> onImageLongClicked(
+                (item.pageNumber - 1).coerceAtLeast(0),
+                item.image,
+                null,
+                onClosed,
+                callback
+            )
+            else -> chapImages?.getOrNull(pos)?.let {
+                onImageLongClicked(pos, it, null, onClosed, callback)
+            } ?: false
+        }
+    }
+
+    private fun createRecyclerGestureDetector(chapImages: List<ani.dantotsu.parsers.MangaImage>?): GestureDetectorCompat {
+        return GestureDetectorCompat(this, object : GesturesListener() {
+            override fun onLongPress(e: MotionEvent) {
+                if (handleRecyclerLongClick(e, chapImages)) {
+                    binding.mangaReaderRecycler.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
+                super.onLongPress(e)
+            }
+
+            override fun onSingleClick(event: MotionEvent) {
+                handleController()
+            }
+        })
+    }
+
+    private fun checkRecyclerEdgeScroll(v: RecyclerView) {
+        val isVertical = defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP
+        val atVerticalEdge = isVertical && (!v.canScrollVertically(-1) || !v.canScrollVertically(1))
+        val atHorizontalEdge = !isVertical && (!v.canScrollHorizontally(-1) || !v.canScrollHorizontally(1))
+
+        if (atVerticalEdge || atHorizontalEdge) {
+            handleController(true)
+        } else if (isContVisible) {
+            handleController(false)
+        }
+    }
+
+    private fun handleReaderItemScroll(item: ReaderItem?) {
+        when (item) {
+            is ReaderItem.Page -> {
+                onChapterScrolledTo(item.chapter, item.pageNumber, item.totalPages)
+                if (item.totalPages - item.pageNumber <= 5) {
+                    chaptersArr.getOrNull(currentChapterIndex + 1)?.let { chapters[it] }?.let {
+                        preloadChapterAndAppend(it)
+                    }
+                }
+                if (item.pageNumber <= 5) {
+                    chaptersArr.getOrNull(currentChapterIndex - 1)?.let { chapters[it] }?.let {
+                        preloadChapterAndPrepend(it)
+                    }
+                }
+            }
+            is ReaderItem.DualPage -> {
+                onChapterScrolledTo(item.chapter, item.pageNumber, item.totalPages)
+                if (item.totalPages - item.pageNumber <= 3) {
+                    chaptersArr.getOrNull(currentChapterIndex + 1)?.let { chapters[it] }?.let {
+                        preloadChapterAndAppend(it)
+                    }
+                }
+                if (item.pageNumber <= 3) {
+                    chaptersArr.getOrNull(currentChapterIndex - 1)?.let { chapters[it] }?.let {
+                        preloadChapterAndPrepend(it)
+                    }
+                }
+            }
+            is ReaderItem.Transition -> {
+                item.toChapter?.let { toChap ->
+                    if (!item.isPrevious) preloadChapterAndAppend(toChap)
+                    else preloadChapterAndPrepend(toChap)
+                }
+            }
+            null -> {}
+        }
+    }
+
+    private fun resolveRecyclerVisiblePosition(manager: PreloadLinearLayoutManager): Int {
+        return if (directionRLBT) {
+            manager.findFirstVisibleItemPosition()
+        } else {
+            manager.findLastVisibleItemPosition()
+        }.takeIf { it != RecyclerView.NO_POSITION } ?: manager.findFirstVisibleItemPosition()
+    }
+
+    private fun createRecyclerScrollListener(manager: PreloadLinearLayoutManager): RecyclerView.OnScrollListener {
+        return object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(v: RecyclerView, dx: Int, dy: Int) {
+                checkRecyclerEdgeScroll(v)
+                val visiblePos = resolveRecyclerVisiblePosition(manager)
+                if (visiblePos != RecyclerView.NO_POSITION) {
+                    handleReaderItemScroll(imageAdapter?.getItem(visiblePos))
+                }
+                super.onScrolled(v, dx, dy)
+            }
+        }
+    }
+
+    private fun handleRecyclerVolumeUpLong(isVertical: Boolean): Boolean {
+        return if (isVertical) {
+            if (!binding.mangaReaderRecycler.canScrollVertically(-1)) {
+                binding.mangaReaderSwipy.onTopSwiped.invoke()
+                true
+            } else false
+        } else {
+            if (!binding.mangaReaderRecycler.canScrollHorizontally(-1)) {
+                binding.mangaReaderSwipy.onLeftSwiped.invoke()
+                true
+            } else false
+        }
+    }
+
+    private fun handleRecyclerVolumeDownLong(isVertical: Boolean): Boolean {
+        return if (isVertical) {
+            if (!binding.mangaReaderRecycler.canScrollVertically(1)) {
+                binding.mangaReaderSwipy.onBottomSwiped.invoke()
+                true
+            } else false
+        } else {
+            if (!binding.mangaReaderRecycler.canScrollHorizontally(1)) {
+                binding.mangaReaderSwipy.onRightSwiped.invoke()
+                true
+            } else false
+        }
+    }
+
+    private fun setupRecyclerVolumeKeys() {
+        val isVertical = defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP
+        onVolumeUp = {
+            val dy = if (isVertical) -500 else 0
+            val dx = if (isVertical) 0 else -500
+            binding.mangaReaderRecycler.smoothScrollBy(dx, dy)
+        }
+        onVolumeUpLong = { handleRecyclerVolumeUpLong(isVertical) }
+        onVolumeDown = {
+            val dy = if (isVertical) 500 else 0
+            val dx = if (isVertical) 0 else 500
+            binding.mangaReaderRecycler.smoothScrollBy(dx, dy)
+        }
+        onVolumeDownLong = { handleRecyclerVolumeDownLong(isVertical) }
+    }
+
+    private fun resolveRecyclerInitialPosition(currentPage: Int): Int {
+        return imageAdapter?.findPositionForPage(chapter, currentPage)?.takeIf { it >= 0 }
+            ?: ((currentPage / (dualPage { 2 } ?: 1)) - 1).coerceAtLeast(0)
+    }
+
+    private fun setupRecyclerReader(chapImages: List<ani.dantotsu.parsers.MangaImage>?, currentPage: Int) {
+        binding.mangaReaderRecyclerContainer.visibility = View.VISIBLE
+        binding.mangaReaderRecyclerContainer.controller.settings.isRotationEnabled =
+            defaultSettings.rotation
+
+        val detector = createRecyclerGestureDetector(chapImages)
+        val isVertical = defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP
+
+        val manager = PreloadLinearLayoutManager(
+            this,
+            if (isVertical) RecyclerView.VERTICAL else RecyclerView.HORIZONTAL,
+            directionRLBT
+        )
+        manager.preloadItemCount = 2
+
+        binding.mangaReaderPager.visibility = View.GONE
+
+        binding.mangaReaderRecycler.apply {
+            clearOnScrollListeners()
+            binding.mangaReaderSwipy.child = this
+            adapter = imageAdapter
+            layoutManager = manager
+            setOnTouchListener { _, event ->
+                if (event != null)
+                    tryWith { detector.onTouchEvent(event) } ?: false
+                else false
+            }
+
+            manager.setStackFromEnd(defaultSettings.direction == BOTTOM_TO_TOP)
+            addOnScrollListener(createRecyclerScrollListener(manager))
+
+            if (isVertical)
+                updatePadding(0, 128f.px, 0, 128f.px)
+            else
+                updatePadding(128f.px, 0, 128f.px, 0)
+
+            snapHelper.attachToRecyclerView(
+                if (defaultSettings.layout == CONTINUOUS_PAGED) this
+                else null
+            )
+
+            setupRecyclerVolumeKeys()
+            scrollToPosition(resolveRecyclerInitialPosition(currentPage))
+        }
+    }
+
+    private fun handlePagedVolumeUpLong(): Boolean {
+        if (binding.mangaReaderPager.currentItem != 0) return false
+        val isHorizontal = defaultSettings.direction == LEFT_TO_RIGHT || defaultSettings.direction == RIGHT_TO_LEFT
+        if (isHorizontal) {
+            if (binding.mangaReaderPager.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+                binding.mangaReaderSwipy.onRightSwiped.invoke()
+            } else {
+                binding.mangaReaderSwipy.onLeftSwiped.invoke()
+            }
+        } else {
+            binding.mangaReaderSwipy.onTopSwiped.invoke()
+        }
+        return true
+    }
+
+    private fun handlePagedVolumeDownLong(): Boolean {
+        val lastPage = (maxChapterPage / (dualPage { 2 } ?: 1)).toInt() - 1
+        if (binding.mangaReaderPager.currentItem < lastPage) return false
+        val isHorizontal = defaultSettings.direction == LEFT_TO_RIGHT || defaultSettings.direction == RIGHT_TO_LEFT
+        if (isHorizontal) {
+            if (binding.mangaReaderPager.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+                binding.mangaReaderSwipy.onLeftSwiped.invoke()
+            } else {
+                binding.mangaReaderSwipy.onRightSwiped.invoke()
+            }
+        } else {
+            binding.mangaReaderSwipy.onBottomSwiped.invoke()
+        }
+        return true
+    }
+
+    private fun setupPagedVolumeKeys() {
+        onVolumeUp = {
+            binding.mangaReaderPager.currentItem -= 1
+        }
+        onVolumeUpLong = {
+            handlePagedVolumeUpLong()
+        }
+        onVolumeDown = {
+            binding.mangaReaderPager.currentItem += 1
+        }
+        onVolumeDownLong = {
+            handlePagedVolumeDownLong()
+        }
+    }
+
+    private fun setupPagedReader(currentPage: Int) {
+        binding.mangaReaderRecyclerContainer.visibility = View.GONE
+        binding.mangaReaderPager.apply {
+            binding.mangaReaderSwipy.child = this
+            visibility = View.VISIBLE
+            adapter = imageAdapter
+            layoutDirection =
+                if (directionRLBT) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            orientation =
+                if (defaultSettings.direction == LEFT_TO_RIGHT || defaultSettings.direction == RIGHT_TO_LEFT)
+                    ViewPager2.ORIENTATION_HORIZONTAL
+                else ViewPager2.ORIENTATION_VERTICAL
+            registerOnPageChangeCallback(pageChangeCallback)
+            offscreenPageLimit = 2
+
+            val pageDiv = dualPage { 2 } ?: 1
+            setCurrentItem(currentPage / pageDiv - 1, false)
+        }
+        setupPagedVolumeKeys()
+    }
+
+    fun applyColorFilter() {
+        val s = defaultSettings
+        MangaColorFilterManager.applyColorFilter(
+            binding.mangaReaderSwipy,
+            colorFilterMode = s.colorFilterMode,
+            brightness = s.filterBrightness,
+            contrast = s.filterContrast,
+            saturation = s.filterSaturation,
+            temperature = s.filterTemperature
+        )
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    fun applySettings(rebindReader: Boolean = false) {
+        saveReaderSettings("${media.id}_current_settings", defaultSettings)
+        applyReaderWindowSettings()
+        applyColorFilter()
+
+        val chapImages = setupChapterImagesAndAdapter()
+        setupSwipeNavigation()
 
         val currentPage = if (directionPagedBT) {
             maxChapterPage - currentChapterPage + 1
@@ -822,167 +1383,10 @@ class MangaReaderActivity : AppCompatActivity() {
             currentChapterPage
         }.toInt()
 
-        if ((defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP)) {
-            binding.mangaReaderSwipy.vertical = true
-            if (defaultSettings.direction == TOP_TO_BOTTOM) {
-                binding.mangaReaderNextChap.text =
-                    chaptersTitleArr.getOrNull(currentChapterIndex + 1) ?: ""
-                binding.mangaReaderPrevChap.text =
-                    chaptersTitleArr.getOrNull(currentChapterIndex - 1) ?: ""
-                binding.BottomSwipeText.text = chaptersTitleArr.getOrNull(currentChapterIndex + 1)
-                    ?: getString(R.string.no_chapter)
-                binding.TopSwipeText.text = chaptersTitleArr.getOrNull(currentChapterIndex - 1)
-                    ?: getString(R.string.no_chapter)
-                binding.mangaReaderSwipy.onTopSwiped = {
-                    binding.mangaReaderPreviousChapter.performClick()
-                }
-                binding.mangaReaderSwipy.onBottomSwiped = {
-                    binding.mangaReaderNextChapter.performClick()
-                }
-            } else {
-                binding.mangaReaderNextChap.text =
-                    chaptersTitleArr.getOrNull(currentChapterIndex + 1) ?: ""
-                binding.mangaReaderPrevChap.text =
-                    chaptersTitleArr.getOrNull(currentChapterIndex - 1) ?: ""
-                binding.BottomSwipeText.text = chaptersTitleArr.getOrNull(currentChapterIndex - 1)
-                    ?: getString(R.string.no_chapter)
-                binding.TopSwipeText.text = chaptersTitleArr.getOrNull(currentChapterIndex + 1)
-                    ?: getString(R.string.no_chapter)
-                binding.mangaReaderSwipy.onTopSwiped = {
-                    binding.mangaReaderNextChapter.performClick()
-                }
-                binding.mangaReaderSwipy.onBottomSwiped = {
-                    binding.mangaReaderPreviousChapter.performClick()
-                }
-            }
-            binding.mangaReaderSwipy.topBeingSwiped = { value ->
-                binding.TopSwipeContainer.apply {
-                    alpha = value
-                    translationY = -height.dp * (1 - min(value, 1f))
-                }
-            }
-            binding.mangaReaderSwipy.bottomBeingSwiped = { value ->
-                binding.BottomSwipeContainer.apply {
-                    alpha = value
-                    translationY = height.dp * (1 - min(value, 1f))
-                }
-            }
+        if (defaultSettings.webGpuRenderer && WebGpuManager.isSupported(this)) {
+            setupWebGpuRenderer(currentPage, rebindReader)
         } else {
-            binding.mangaReaderSwipy.vertical = false
-            binding.mangaReaderNextChap.text =
-                chaptersTitleArr.getOrNull(currentChapterIndex + 1) ?: ""
-            binding.mangaReaderPrevChap.text =
-                chaptersTitleArr.getOrNull(currentChapterIndex - 1) ?: ""
-            if (defaultSettings.direction == RIGHT_TO_LEFT) {
-                binding.LeftSwipeText.text = chaptersTitleArr.getOrNull(currentChapterIndex + 1)
-                    ?: getString(R.string.no_chapter)
-                binding.RightSwipeText.text = chaptersTitleArr.getOrNull(currentChapterIndex - 1)
-                    ?: getString(R.string.no_chapter)
-                binding.mangaReaderSwipy.onLeftSwiped = {
-                    binding.mangaReaderNextChapter.performClick()
-                }
-                binding.mangaReaderSwipy.onRightSwiped = {
-                    binding.mangaReaderPreviousChapter.performClick()
-                }
-            } else {
-                binding.LeftSwipeText.text = chaptersTitleArr.getOrNull(currentChapterIndex - 1)
-                    ?: getString(R.string.no_chapter)
-                binding.RightSwipeText.text = chaptersTitleArr.getOrNull(currentChapterIndex + 1)
-                    ?: getString(R.string.no_chapter)
-                binding.mangaReaderSwipy.onLeftSwiped = {
-                    binding.mangaReaderPreviousChapter.performClick()
-                }
-                binding.mangaReaderSwipy.onRightSwiped = {
-                    binding.mangaReaderNextChapter.performClick()
-                }
-            }
-            binding.mangaReaderSwipy.leftBeingSwiped = { value ->
-                binding.LeftSwipeContainer.apply {
-                    alpha = value
-                    translationX = -width.dp * (1 - min(value, 1f))
-                }
-            }
-            binding.mangaReaderSwipy.rightBeingSwiped = { value ->
-                binding.RightSwipeContainer.apply {
-                    alpha = value
-                    translationX = width.dp * (1 - min(value, 1f))
-                }
-            }
-        }
-
-        if (useWebGpu) {
-            binding.mangaReaderRecyclerContainer.visibility = View.GONE
-            binding.mangaReaderPager.visibility = View.GONE
-            binding.mangaReaderWebGpuContainer.visibility = View.VISIBLE
-            binding.mangaReaderSwipy.isEnabled = false
-
-            val isContinuous = defaultSettings.layout != PAGED
-            val isVertical = defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP
-            val isReversed = directionRLBT
-
-            val currentGpu = webGpuReaderView
-            var needsBind = rebindReader
-            if (currentGpu == null || currentGpu.isContinuous != isContinuous || currentGpu.isVertical != isVertical || currentGpu.isReversed != isReversed) {
-                needsBind = true
-                currentGpu?.destroy()
-                binding.mangaReaderWebGpuContainer.removeAllViews()
-                val newGpu = WebGpuReaderView(this, isContinuous = isContinuous, isVertical = isVertical, isReversed = isReversed)
-                binding.mangaReaderWebGpuContainer.addView(
-                    newGpu.viewer,
-                    android.widget.FrameLayout.LayoutParams(
-                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                )
-                // M3E loading indicators drawn over pages that are still loading.
-                binding.mangaReaderWebGpuContainer.addView(
-                    newGpu.loadingOverlay,
-                    android.widget.FrameLayout.LayoutParams(
-                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                )
-                webGpuReaderView = newGpu
-            }
-            binding.mangaReaderSwipy.child = webGpuReaderView?.viewer
-            val gpu = webGpuReaderView
-            // Most settings (padding, controls, keep-screen-on, colours...) don't touch the pages:
-            // rebinding dropped every decoded page and re-downloaded them. Only a new chapter, a new
-            // viewer or a decode setting (crop borders) rebuilds the timeline.
-            if (gpu != null && (needsBind || !gpu.hasChapter(chapter) ||
-                    gpu.boundCropBorders != defaultSettings.cropBorders)
-            ) {
-                gpu.bind(chapter, currentPage)
-            }
-
-            onVolumeUp = {
-                webGpuReaderView?.scrollUp()
-            }
-            onVolumeDown = {
-                webGpuReaderView?.scrollDown()
-            }
-            onVolumeUpLong = {
-                if (webGpuReaderView?.currentPosition == 0) {
-                    if (isVertical) {
-                        binding.mangaReaderSwipy.onTopSwiped.invoke()
-                    } else {
-                        if (isReversed) binding.mangaReaderSwipy.onRightSwiped.invoke() else binding.mangaReaderSwipy.onLeftSwiped.invoke()
-                    }
-                    true
-                } else false
-            }
-            onVolumeDownLong = {
-                val lastIndex = (maxChapterPage - 1).toInt()
-                if (webGpuReaderView?.currentPosition?.let { it >= lastIndex } == true) {
-                    if (isVertical) {
-                        binding.mangaReaderSwipy.onBottomSwiped.invoke()
-                    } else {
-                        if (isReversed) binding.mangaReaderSwipy.onLeftSwiped.invoke() else binding.mangaReaderSwipy.onRightSwiped.invoke()
-                    }
-                    true
-                } else false
-            }
-        } else {
+            binding.mangaReaderSwipy.canChildScrollCallback = null
             binding.mangaReaderSwipy.isEnabled = true
             if (webGpuReaderView != null) {
                 webGpuReaderView?.destroy()
@@ -992,265 +1396,12 @@ class MangaReaderActivity : AppCompatActivity() {
             binding.mangaReaderWebGpuContainer.visibility = View.GONE
 
             if (defaultSettings.layout != PAGED) {
-
-            binding.mangaReaderRecyclerContainer.visibility = View.VISIBLE
-            binding.mangaReaderRecyclerContainer.controller.settings.isRotationEnabled =
-                defaultSettings.rotation
-
-            val detector = GestureDetectorCompat(this, object : GesturesListener() {
-                override fun onLongPress(e: MotionEvent) {
-                    if (binding.mangaReaderRecycler.findChildViewUnder(e.x, e.y).let { child ->
-                            child ?: return@let false
-                            val frameLayout = child as? GestureFrameLayout ?: return@let false
-                            val pos = binding.mangaReaderRecycler.getChildAdapterPosition(child)
-                            val callback: (ImageViewDialog) -> Unit = { dialog ->
-                                lifecycleScope.launch {
-                                    imageAdapter?.loadImage(
-                                        pos,
-                                        frameLayout
-                                    )
-                                }
-                                binding.mangaReaderRecycler.performHapticFeedback(
-                                    HapticFeedbackConstants.LONG_PRESS
-                                )
-                                dialog.dismiss()
-                            }
-                            dualPage {
-                                val page =
-                                    chapter.dualPages().getOrNull(pos) ?: return@dualPage false
-                                val nextPage = page.second
-                                if (defaultSettings.direction != LEFT_TO_RIGHT && nextPage != null)
-                                    onImageLongClicked(pos * 2, nextPage, page.first, callback)
-                                else
-                                    onImageLongClicked(pos * 2, page.first, nextPage, callback)
-                            } ?: onImageLongClicked(
-                                pos,
-                                chapImages.getOrNull(pos) ?: return@let false,
-                                null,
-                                callback
-                            )
-                        }
-                    ) binding.mangaReaderRecycler.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                    super.onLongPress(e)
-                }
-
-                override fun onSingleClick(event: MotionEvent) {
-                    handleController()
-                }
-            })
-
-            val manager = PreloadLinearLayoutManager(
-                this,
-                if (defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP)
-                    RecyclerView.VERTICAL
-                else
-                    RecyclerView.HORIZONTAL,
-                directionRLBT
-            )
-            manager.preloadItemCount = 2
-
-            binding.mangaReaderPager.visibility = View.GONE
-
-            binding.mangaReaderRecycler.apply {
-                clearOnScrollListeners()
-                binding.mangaReaderSwipy.child = this
-                adapter = imageAdapter
-                layoutManager = manager
-                setOnTouchListener { _, event ->
-                    if (event != null)
-                        tryWith { detector.onTouchEvent(event) } ?: false
-                    else false
-                }
-
-                manager.setStackFromEnd(defaultSettings.direction == BOTTOM_TO_TOP)
-
-                addOnScrollListener(object : RecyclerView.OnScrollListener() {
-                    override fun onScrolled(v: RecyclerView, dx: Int, dy: Int) {
-                        defaultSettings.apply {
-                            if (
-                                ((direction == TOP_TO_BOTTOM || direction == BOTTOM_TO_TOP)
-                                        && (!v.canScrollVertically(-1) || !v.canScrollVertically(1)))
-                                ||
-                                ((direction == LEFT_TO_RIGHT || direction == RIGHT_TO_LEFT)
-                                        && (!v.canScrollHorizontally(-1) || !v.canScrollHorizontally(
-                                    1
-                                )))
-                            ) {
-                                handleController(true)
-                            } else if (isContVisible) handleController(false)
-                        }
-
-                        val visiblePos = if (directionRLBT) {
-                            manager.findFirstVisibleItemPosition()
-                        } else {
-                            manager.findLastVisibleItemPosition()
-                        }.takeIf { it != RecyclerView.NO_POSITION } ?: manager.findFirstVisibleItemPosition()
-
-                        if (visiblePos != RecyclerView.NO_POSITION) {
-                            val item = imageAdapter?.getItem(visiblePos)
-                            when (item) {
-                                is ReaderItem.Page -> {
-                                    onChapterScrolledTo(item.chapter, item.pageNumber, item.totalPages)
-                                    if (item.totalPages - item.pageNumber <= 5) {
-                                        val nextIdx = currentChapterIndex + 1
-                                        val nextChap = chaptersArr.getOrNull(nextIdx)?.let { chapters[it] }
-                                        if (nextChap != null) {
-                                            preloadChapterAndAppend(nextChap)
-                                        }
-                                    }
-                                    if (item.pageNumber <= 5) {
-                                        val prevIdx = currentChapterIndex - 1
-                                        val prevChap = chaptersArr.getOrNull(prevIdx)?.let { chapters[it] }
-                                        if (prevChap != null) {
-                                            preloadChapterAndPrepend(prevChap)
-                                        }
-                                    }
-                                }
-                                is ReaderItem.DualPage -> {
-                                    onChapterScrolledTo(item.chapter, item.pageNumber, item.totalPages)
-                                    if (item.totalPages - item.pageNumber <= 3) {
-                                        val nextIdx = currentChapterIndex + 1
-                                        val nextChap = chaptersArr.getOrNull(nextIdx)?.let { chapters[it] }
-                                        if (nextChap != null) {
-                                            preloadChapterAndAppend(nextChap)
-                                        }
-                                    }
-                                    if (item.pageNumber <= 3) {
-                                        val prevIdx = currentChapterIndex - 1
-                                        val prevChap = chaptersArr.getOrNull(prevIdx)?.let { chapters[it] }
-                                        if (prevChap != null) {
-                                            preloadChapterAndPrepend(prevChap)
-                                        }
-                                    }
-                                }
-                                is ReaderItem.Transition -> {
-                                    if (!item.isPrevious) {
-                                        item.toChapter?.let { toChap ->
-                                            preloadChapterAndAppend(toChap)
-                                        }
-                                    } else {
-                                        item.toChapter?.let { toChap ->
-                                            preloadChapterAndPrepend(toChap)
-                                        }
-                                    }
-                                }
-                                null -> {}
-                            }
-                        }
-                        super.onScrolled(v, dx, dy)
-                    }
-                })
-                if ((defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP))
-                    updatePadding(0, 128f.px, 0, 128f.px)
-                else
-                    updatePadding(128f.px, 0, 128f.px, 0)
-
-                snapHelper.attachToRecyclerView(
-                    if (defaultSettings.layout == CONTINUOUS_PAGED) this
-                    else null
-                )
-
-                onVolumeUp = {
-                    if ((defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP))
-                        binding.mangaReaderRecycler.smoothScrollBy(0, -500)
-                    else
-                        binding.mangaReaderRecycler.smoothScrollBy(-500, 0)
-                }
-
-                onVolumeUpLong = {
-                    if (defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP) {
-                        if (!binding.mangaReaderRecycler.canScrollVertically(-1)) {
-                            binding.mangaReaderSwipy.onTopSwiped.invoke()
-                            true
-                        } else false
-                    } else {
-                        if (!binding.mangaReaderRecycler.canScrollHorizontally(-1)) {
-                            binding.mangaReaderSwipy.onLeftSwiped.invoke()
-                            true
-                        } else false
-                    }
-                }
-
-                onVolumeDown = {
-                    if ((defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP))
-                        binding.mangaReaderRecycler.smoothScrollBy(0, 500)
-                    else
-                        binding.mangaReaderRecycler.smoothScrollBy(500, 0)
-                }
-
-                onVolumeDownLong = {
-                    if (defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP) {
-                        if (!binding.mangaReaderRecycler.canScrollVertically(1)) {
-                            binding.mangaReaderSwipy.onBottomSwiped.invoke()
-                            true
-                        } else false
-                    } else {
-                        if (!binding.mangaReaderRecycler.canScrollHorizontally(1)) {
-                            binding.mangaReaderSwipy.onRightSwiped.invoke()
-                            true
-                        } else false
-                    }
-                }
-
-                val initialPos = imageAdapter?.findPositionForPage(chapter, currentPage)?.takeIf { it >= 0 }
-                    ?: ((currentPage / (dualPage { 2 } ?: 1)) - 1).coerceAtLeast(0)
-                scrollToPosition(initialPos)
-            }
-        } else {
-            binding.mangaReaderRecyclerContainer.visibility = View.GONE
-            binding.mangaReaderPager.apply {
-                binding.mangaReaderSwipy.child = this
-                visibility = View.VISIBLE
-                adapter = imageAdapter
-                layoutDirection =
-                    if (directionRLBT) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-                orientation =
-                    if (defaultSettings.direction == LEFT_TO_RIGHT || defaultSettings.direction == RIGHT_TO_LEFT)
-                        ViewPager2.ORIENTATION_HORIZONTAL
-                    else ViewPager2.ORIENTATION_VERTICAL
-                registerOnPageChangeCallback(pageChangeCallback)
-                offscreenPageLimit = 2
-
-                setCurrentItem(currentPage / (dualPage { 2 } ?: 1) - 1, false)
-            }
-            onVolumeUp = {
-                binding.mangaReaderPager.currentItem -= 1
-            }
-            onVolumeUpLong = {
-                if (binding.mangaReaderPager.currentItem == 0) {
-                    if (defaultSettings.direction == LEFT_TO_RIGHT || defaultSettings.direction == RIGHT_TO_LEFT) {
-                        if (binding.mangaReaderPager.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
-                            binding.mangaReaderSwipy.onRightSwiped.invoke()
-                        } else {
-                            binding.mangaReaderSwipy.onLeftSwiped.invoke()
-                        }
-                    } else {
-                        binding.mangaReaderSwipy.onTopSwiped.invoke()
-                    }
-                    true
-                } else false
-            }
-            
-            onVolumeDown = {
-                binding.mangaReaderPager.currentItem += 1
-            }
-            onVolumeDownLong = {
-                val lastPage = (maxChapterPage / (dualPage { 2 } ?: 1)).toInt() - 1
-                if (binding.mangaReaderPager.currentItem >= lastPage) {
-                    if (defaultSettings.direction == LEFT_TO_RIGHT || defaultSettings.direction == RIGHT_TO_LEFT) {
-                        if (binding.mangaReaderPager.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
-                            binding.mangaReaderSwipy.onLeftSwiped.invoke()
-                        } else {
-                            binding.mangaReaderSwipy.onRightSwiped.invoke()
-                        }
-                    } else {
-                        binding.mangaReaderSwipy.onBottomSwiped.invoke()
-                    }
-                    true
-                } else false
+                setupRecyclerReader(chapImages, currentPage)
+            } else {
+                setupPagedReader(currentPage)
             }
         }
-        }
+        setupAutoScrollSettings()
     }
 
     private var onVolumeUp: (() -> Unit)? = null
@@ -1259,49 +1410,87 @@ class MangaReaderActivity : AppCompatActivity() {
     private var onVolumeDownLong: (() -> Boolean)? = null
     private var volumeLongPressHandled = false
     
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        return when (event.keyCode) {
-            KEYCODE_VOLUME_UP, KEYCODE_DPAD_UP, KEYCODE_PAGE_UP -> {
-                if (event.keyCode == KEYCODE_VOLUME_UP && !defaultSettings.volumeButtons)
-                    return false
-                if (event.action == ACTION_DOWN) {
-                    if (event.repeatCount == 0) {
-                        volumeLongPressHandled = false
-                        onVolumeUp?.invoke()
-                    } else if (event.repeatCount >= 8 && !volumeLongPressHandled) {
-                        if (onVolumeUpLong?.invoke() == true) {
-                            volumeLongPressHandled = true
-                        } else {
-                            onVolumeUp?.invoke()
-                        }
-                    } else if (!volumeLongPressHandled) {
-                        onVolumeUp?.invoke()
-                    }
-                    true
-                } else if (event.action == KeyEvent.ACTION_UP) {
-                    true
-                } else false
+    private fun handleVolumeKeyEvent(
+        event: KeyEvent,
+        onShortPress: (() -> Unit)?,
+        onLongPress: (() -> Boolean)?
+    ): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            if (event.repeatCount == 0) {
+                volumeLongPressHandled = false
+                onShortPress?.invoke()
+            } else if (event.repeatCount >= 8 && !volumeLongPressHandled) {
+                if (onLongPress?.invoke() == true) {
+                    volumeLongPressHandled = true
+                } else {
+                    onShortPress?.invoke()
+                }
+            } else if (!volumeLongPressHandled) {
+                onShortPress?.invoke()
             }
-            KEYCODE_VOLUME_DOWN, KEYCODE_DPAD_DOWN, KEYCODE_PAGE_DOWN -> {
-                if (event.keyCode == KEYCODE_VOLUME_DOWN && !defaultSettings.volumeButtons)
+            return true
+        } else if (event.action == KeyEvent.ACTION_UP) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * What a TV remote adds to the paging below: OK and Menu show the controls, the arrows move
+     * between them while they are up, and left and right turn the page while they are not.
+     * Null leaves the key to the paging.
+     */
+    private fun handleRemoteKey(event: KeyEvent): Boolean? {
+        val keyCode = event.keyCode
+        val released = event.action == KeyEvent.ACTION_UP
+        val sideways = keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+        val arrow = sideways || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+        return when {
+            keyCode == KeyEvent.KEYCODE_MENU -> {
+                if (released) toggleControlsFromRemote()
+                true
+            }
+            !arrow && !event.isConfirmKey() -> null
+            isContVisible -> {
+                if (binding.mangaReaderCont.hasFocus()) return super.dispatchKeyEvent(event)
+                binding.mangaReaderCont.requestFocus()
+                true
+            }
+            event.isConfirmKey() -> {
+                if (released) toggleControlsFromRemote()
+                true
+            }
+            sideways -> turnPage(event)
+            else -> null
+        }
+    }
+
+    private fun toggleControlsFromRemote() {
+        handleController()
+        if (isContVisible) binding.mangaReaderCont.requestFocus()
+    }
+
+    private fun turnPage(event: KeyEvent): Boolean {
+        val left = event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+        // the paged readers count pages right to left; the scrolling one just moves where pointed
+        val leftIsNext = defaultSettings.direction == RIGHT_TO_LEFT &&
+            !binding.mangaReaderRecyclerContainer.isVisible
+        return if (left == leftIsNext) handleVolumeKeyEvent(event, onVolumeDown, onVolumeDownLong)
+        else handleVolumeKeyEvent(event, onVolumeUp, onVolumeUpLong)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.isFromRemote(this)) handleRemoteKey(event)?.let { return it }
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_PAGE_UP -> {
+                if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP && !defaultSettings.volumeButtons)
                     return false
-                if (event.action == ACTION_DOWN) {
-                    if (event.repeatCount == 0) {
-                        volumeLongPressHandled = false
-                        onVolumeDown?.invoke()
-                    } else if (event.repeatCount >= 8 && !volumeLongPressHandled) {
-                        if (onVolumeDownLong?.invoke() == true) {
-                            volumeLongPressHandled = true
-                        } else {
-                            onVolumeDown?.invoke()
-                        }
-                    } else if (!volumeLongPressHandled) {
-                        onVolumeDown?.invoke()
-                    }
-                    true
-                } else if (event.action == KeyEvent.ACTION_UP) {
-                    true
-                } else false
+                handleVolumeKeyEvent(event, onVolumeUp, onVolumeUpLong)
+            }
+            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
+                if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && !defaultSettings.volumeButtons)
+                    return false
+                handleVolumeKeyEvent(event, onVolumeDown, onVolumeDownLong)
             }
             else -> {
                 super.dispatchKeyEvent(event)
@@ -1335,152 +1524,118 @@ class MangaReaderActivity : AppCompatActivity() {
         LEFT, RIGHT, CENTER
     }
 
+    private fun determinePressPosition(x: Int, y: Int, screenWidth: Int): PressPos {
+        val isRtl = defaultSettings.direction == RIGHT_TO_LEFT
+        val leftBoundary = screenWidth * 0.28f
+        val rightBoundary = screenWidth * 0.72f
+        return when {
+            x < leftBoundary -> if (isRtl) PressPos.RIGHT else PressPos.LEFT
+            x > rightBoundary -> if (isRtl) PressPos.LEFT else PressPos.RIGHT
+            else -> PressPos.CENTER
+        }
+    }
+
+    private fun navigatePaged(pressLocation: PressPos): Boolean {
+        if (pressLocation == PressPos.LEFT) {
+            if (binding.mangaReaderPager.currentItem > 0) {
+                if (imageAdapter?.isZoomed() == true) {
+                    imageAdapter?.setZoom(1f)
+                }
+                binding.mangaReaderPager.currentItem -= 1
+            }
+            return true
+        } else if (pressLocation == PressPos.RIGHT) {
+            if (binding.mangaReaderPager.currentItem < maxChapterPage - 1) {
+                if (imageAdapter?.isZoomed() == true) {
+                    imageAdapter?.setZoom(1f)
+                }
+                binding.mangaReaderPager.currentItem += 1
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun handlePagedNavigation(event: MotionEvent?): Boolean {
+        if (event == null || defaultSettings.layout != PAGED) return false
+        if (event.action != MotionEvent.ACTION_UP) return true
+
+        val x = event.rawX.toInt()
+        val y = event.rawY.toInt()
+        val screenWidth = Resources.getSystem().displayMetrics.widthPixels
+        val pressLocation = determinePressPosition(x, y, screenWidth)
+        return navigatePaged(pressLocation)
+    }
+
+    private fun updateScrollBar() {
+        if (defaultSettings.hideScrollBar) {
+            binding.mangaReaderSliderContainer.visibility = View.GONE
+            return
+        }
+
+        // along the bottom, or a 48dp bar down the side with the slider turned upright
+        binding.mangaReaderSliderContainer.vertical = !defaultSettings.horizontalScrollBar
+        binding.mangaReaderSliderContainer.visibility = View.VISIBLE
+        binding.mangaReaderSlider.layoutDirection =
+            if (directionRLBT) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+    }
+
+    private fun animateControllerVisibility(shouldShow: Boolean?) {
+        shouldShow?.apply { isContVisible = !this }
+        if (isContVisible) {
+            isContVisible = false
+            if (!isAnimating) {
+                isAnimating = true
+                ObjectAnimator.ofFloat(binding.mangaReaderCont, "alpha", 1f, 0f)
+                    .setDuration(controllerDuration).start()
+                ObjectAnimator.ofFloat(
+                    binding.mangaReaderBottomLayout,
+                    "translationY",
+                    0f,
+                    128f
+                ).apply {
+                    interpolator = overshoot
+                    duration = controllerDuration
+                    start()
+                }
+                ObjectAnimator.ofFloat(binding.mangaReaderTopLayout, "translationY", 0f, -128f)
+                    .apply {
+                        interpolator = overshoot
+                        duration = controllerDuration
+                        start()
+                    }
+            }
+            gone()
+        } else {
+            isContVisible = true
+            binding.mangaReaderCont.visibility = View.VISIBLE
+            ObjectAnimator.ofFloat(binding.mangaReaderCont, "alpha", 0f, 1f)
+                .setDuration(controllerDuration).start()
+            ObjectAnimator.ofFloat(binding.mangaReaderTopLayout, "translationY", -128f, 0f)
+                .apply {
+                    interpolator = overshoot
+                    duration = controllerDuration
+                    start()
+                }
+            ObjectAnimator.ofFloat(binding.mangaReaderBottomLayout, "translationY", 128f, 0f)
+                .apply {
+                    interpolator = overshoot
+                    duration = controllerDuration
+                    start()
+                }
+        }
+    }
+
     fun handleController(shouldShow: Boolean? = null, event: MotionEvent? = null) {
-        var pressLocation = PressPos.CENTER
         if (!sliding) {
-            if (event != null && defaultSettings.layout == PAGED) {
-                if (event.action != MotionEvent.ACTION_UP) return
-                val x = event.rawX.toInt()
-                val y = event.rawY.toInt()
-                val screenWidth = Resources.getSystem().displayMetrics.widthPixels
-                //if in the 1st 1/5th of the screen width, left and lower than 1/5th of the screen height, left
-                if (screenWidth / 5 in x + 1..<y) {
-                    pressLocation = if (defaultSettings.direction == RIGHT_TO_LEFT) {
-                        PressPos.RIGHT
-                    } else {
-                        PressPos.LEFT
-                    }
-                }
-                //if in the last 1/5th of the screen width, right and lower than 1/5th of the screen height, right
-                else if (x > screenWidth - screenWidth / 5 && y > screenWidth / 5) {
-                    pressLocation = if (defaultSettings.direction == RIGHT_TO_LEFT) {
-                        PressPos.LEFT
-                    } else {
-                        PressPos.RIGHT
-                    }
-                }
-            }
-
-            // if pressLocation is left or right go to previous or next page (paged mode only)
-            if (pressLocation == PressPos.LEFT) {
-
-                if (binding.mangaReaderPager.currentItem > 0) {
-                    //if  the current images zoomed in, go back to normal before going to previous page
-                    if (imageAdapter?.isZoomed() == true) {
-                        imageAdapter?.setZoom(1f)
-                    }
-                    binding.mangaReaderPager.currentItem -= 1
-                    return
-                }
-
-            } else if (pressLocation == PressPos.RIGHT) {
-                if (binding.mangaReaderPager.currentItem < maxChapterPage - 1) {
-                    //if  the current images zoomed in, go back to normal before going to next page
-                    if (imageAdapter?.isZoomed() == true) {
-                        imageAdapter?.setZoom(1f)
-                    }
-                    //if right to left, go to previous page
-                    binding.mangaReaderPager.currentItem += 1
-                    return
-                }
-            }
+            if (handlePagedNavigation(event)) return
 
             if (!PrefManager.getVal<Boolean>(PrefName.ShowSystemBars)) {
                 hideSystemBars()
                 checkNotch()
             }
-            // Hide the scrollbar completely
-            if (defaultSettings.hideScrollBar) {
-                binding.mangaReaderSliderContainer.visibility = View.GONE
-            } else {
-                if (defaultSettings.horizontalScrollBar) {
-                    binding.mangaReaderSliderContainer.updateLayoutParams {
-                        height = ViewGroup.LayoutParams.WRAP_CONTENT
-                        width = ViewGroup.LayoutParams.WRAP_CONTENT
-                    }
-
-                    binding.mangaReaderSlider.apply {
-                        updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                            width = ViewGroup.LayoutParams.MATCH_PARENT
-                        }
-                        rotation = 0f
-                    }
-
-                } else {
-                    binding.mangaReaderSliderContainer.updateLayoutParams {
-                        height = ViewGroup.LayoutParams.MATCH_PARENT
-                        width = 48f.px
-                    }
-
-                    binding.mangaReaderSlider.apply {
-                        updateLayoutParams {
-                            width = binding.mangaReaderSliderContainer.height - 16f.px
-                        }
-                        rotation = 90f
-                    }
-                }
-                binding.mangaReaderSliderContainer.visibility = View.VISIBLE
-            }
-            //horizontal scrollbar
-            if (defaultSettings.horizontalScrollBar) {
-                binding.mangaReaderSliderContainer.updateLayoutParams {
-                    height = ViewGroup.LayoutParams.WRAP_CONTENT
-                    width = ViewGroup.LayoutParams.WRAP_CONTENT
-                }
-
-                binding.mangaReaderSlider.apply {
-                    updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                        width = ViewGroup.LayoutParams.MATCH_PARENT
-                    }
-                    rotation = 0f
-                }
-
-            } else {
-                binding.mangaReaderSliderContainer.updateLayoutParams {
-                    height = ViewGroup.LayoutParams.MATCH_PARENT
-                    width = 48f.px
-                }
-
-                binding.mangaReaderSlider.apply {
-                    updateLayoutParams {
-                        width = binding.mangaReaderSliderContainer.height - 16f.px
-                    }
-                    rotation = 90f
-                }
-            }
-            binding.mangaReaderSlider.layoutDirection =
-                if (directionRLBT)
-                    View.LAYOUT_DIRECTION_RTL
-                else
-                    View.LAYOUT_DIRECTION_LTR
-            shouldShow?.apply { isContVisible = !this }
-            if (isContVisible) {
-                isContVisible = false
-                if (!isAnimating) {
-                    isAnimating = true
-                    ObjectAnimator.ofFloat(binding.mangaReaderCont, "alpha", 1f, 0f)
-                        .setDuration(controllerDuration).start()
-                    ObjectAnimator.ofFloat(
-                        binding.mangaReaderBottomLayout,
-                        "translationY",
-                        0f,
-                        128f
-                    )
-                        .apply { interpolator = overshoot;duration = controllerDuration;start() }
-                    ObjectAnimator.ofFloat(binding.mangaReaderTopLayout, "translationY", 0f, -128f)
-                        .apply { interpolator = overshoot;duration = controllerDuration;start() }
-                }
-                gone()
-            } else {
-                isContVisible = true
-                binding.mangaReaderCont.visibility = View.VISIBLE
-                ObjectAnimator.ofFloat(binding.mangaReaderCont, "alpha", 0f, 1f)
-                    .setDuration(controllerDuration).start()
-                ObjectAnimator.ofFloat(binding.mangaReaderTopLayout, "translationY", -128f, 0f)
-                    .apply { interpolator = overshoot;duration = controllerDuration;start() }
-                ObjectAnimator.ofFloat(binding.mangaReaderBottomLayout, "translationY", 128f, 0f)
-                    .apply { interpolator = overshoot;duration = controllerDuration;start() }
-            }
+            updateScrollBar()
+            animateControllerVisibility(shouldShow)
         }
     }
 
@@ -1541,61 +1696,85 @@ class MangaReaderActivity : AppCompatActivity() {
         progress(false, runnable)
     }
 
+    private fun resolveSelectedChapterNumber(): String {
+        val selectedChap = media.manga?.selectedChapter?.number
+            ?: if (::chapter.isInitialized) chapter.number else null
+        return selectedChap?.let { MediaNameAdapter.findChapterNumber(it)?.toString() }
+            ?: selectedChap ?: ""
+    }
+
+    private fun showProgressUpdateDialog(runnable: Runnable) {
+        val dialogView = composeDialogView {
+            var checked by rememberSaveable { mutableStateOf(false) }
+            val onChecked = { value: Boolean ->
+                checked = value
+                PrefManager.setCustomVal("${media.id}_progressDialog", !value)
+                showProgressDialog = !value
+            }
+            // the text is part of the box, as it was on the old CheckBox
+            Row(
+                Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox, onValueChange = onChecked)
+                    .padding(androidx.compose.ui.unit.Dp(16f)),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked, onChecked)
+                Text(
+                    getString(R.string.dont_ask_again, media.userPreferredName), color = MaterialTheme.colorScheme.onSurface,
+                    style = androidx.compose.ui.text.TextStyle(
+                        fontFamily = ani.dantotsu.ui.theme.PoppinsFamily,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                        fontSize = androidx.compose.ui.unit.TextUnit(12f, androidx.compose.ui.unit.TextUnitType.Sp),
+                    ),
+                )
+            }
+        }
+        customAlertDialog().apply {
+            setTitle(R.string.title_update_progress)
+            setCustomView(dialogView)
+            setCancelable(false)
+            setPosButton(R.string.yes) {
+                PrefManager.setCustomVal("${media.id}_save_progress", true)
+                val chapNumStr = resolveSelectedChapterNumber()
+                if (chapNumStr.isNotEmpty()) {
+                    updateProgress(media, chapNumStr)
+                }
+                runnable.run()
+            }
+            setNegButton(R.string.no) {
+                PrefManager.setCustomVal("${media.id}_save_progress", false)
+                runnable.run()
+            }
+            setOnCancelListener { hideSystemBars() }
+            show()
+        }
+    }
+
+    private fun updateProgressSilently(incognito: Boolean, runnable: Runnable) {
+        if (!incognito && PrefManager.getCustomVal("${media.id}_save_progress", true) &&
+            (!media.isAdult || PrefManager.getVal<Boolean>(PrefName.UpdateForHReader))
+        ) {
+            val chapNumStr = resolveSelectedChapterNumber()
+            if (chapNumStr.isNotEmpty()) {
+                updateProgress(media, chapNumStr)
+            }
+        }
+        runnable.run()
+    }
+
     private fun progress(forceComplete: Boolean, runnable: Runnable) {
         val chapterCompleted = forceComplete || (maxChapterPage > 0 && maxChapterPage - currentChapterPage <= 1)
         if (chapterCompleted) {
             maybeHandleSubscriptionAfterChapterCompletion()
         }
         if (chapterCompleted && Anilist.userid != null) {
-            showProgressDialog =
-                if (PrefManager.getVal(PrefName.AskIndividualReader)) PrefManager.getCustomVal(
-                    "${media.id}_progressDialog",
-                    true
-                ) else false
+            showProgressDialog = if (PrefManager.getVal(PrefName.AskIndividualReader)) {
+                PrefManager.getCustomVal("${media.id}_progressDialog", true)
+            } else false
             val incognito: Boolean = PrefManager.getVal(PrefName.Incognito)
             if (showProgressDialog && !incognito) {
-
-                val dialogView = layoutInflater.inflate(R.layout.item_custom_dialog, null)
-                val checkbox = dialogView.findViewById<CheckBox>(R.id.dialog_checkbox)
-                checkbox.text = getString(R.string.dont_ask_again, media.userPreferredName)
-                checkbox.setOnCheckedChangeListener { _, isChecked ->
-                    PrefManager.setCustomVal("${media.id}_progressDialog", !isChecked)
-                    showProgressDialog = !isChecked
-                }
-                customAlertDialog().apply {
-                    setTitle(R.string.title_update_progress)
-                    setCustomView(dialogView)
-                    setCancelable(false)
-                    setPosButton(R.string.yes) {
-                        PrefManager.setCustomVal("${media.id}_save_progress", true)
-                        val selectedChap = media.manga?.selectedChapter?.number ?: if (this@MangaReaderActivity::chapter.isInitialized) chapter.number else null
-                        val chapNumStr = selectedChap?.let { MediaNameAdapter.findChapterNumber(it)?.toString() } ?: selectedChap ?: ""
-                        if (chapNumStr.isNotEmpty()) {
-                            updateProgress(media, chapNumStr)
-                        }
-                        runnable.run()
-                    }
-                    setNegButton(R.string.no) {
-                        PrefManager.setCustomVal("${media.id}_save_progress", false)
-                        runnable.run()
-                    }
-                    setOnCancelListener { hideSystemBars() }
-                    show()
-
-                }
+                showProgressUpdateDialog(runnable)
             } else {
-                if (!incognito && PrefManager.getCustomVal(
-                        "${media.id}_save_progress",
-                        true
-                    ) && if (media.isAdult) PrefManager.getVal(PrefName.UpdateForHReader) else true
-                ) {
-                    val selectedChap = media.manga?.selectedChapter?.number ?: if (this@MangaReaderActivity::chapter.isInitialized) chapter.number else null
-                    val chapNumStr = selectedChap?.let { MediaNameAdapter.findChapterNumber(it)?.toString() } ?: selectedChap ?: ""
-                    if (chapNumStr.isNotEmpty()) {
-                        updateProgress(media, chapNumStr)
-                    }
-                }
-                runnable.run()
+                updateProgressSilently(incognito, runnable)
             }
         } else {
             runnable.run()
@@ -1709,6 +1888,7 @@ class MangaReaderActivity : AppCompatActivity() {
         pos: Int,
         img1: MangaImage,
         img2: MangaImage?,
+        onClosed: (() -> Unit)? = null,
         callback: ((ImageViewDialog) -> Unit)? = null
     ): Boolean {
         if (!defaultSettings.longClickImage) return false
@@ -1737,6 +1917,7 @@ class MangaReaderActivity : AppCompatActivity() {
             trans1 = transforms1.ifEmpty { null }
             trans2 = transforms2.ifEmpty { null }
             onReloadPressed = callback
+            onDismissed = onClosed
             show(supportFragmentManager, "image")
         }
         return true
@@ -1753,7 +1934,7 @@ class MangaReaderActivity : AppCompatActivity() {
         saveCurrentSettings()
         if (defaultSettings.layout != PAGED) {
             val screenWidth = Resources.getSystem().displayMetrics.widthPixels
-            val paddingPx = ((paddingPercent / 100f) * (screenWidth / 2f)).toInt()
+            val paddingPx = (paddingPercent / 100f * (screenWidth / 2f)).toInt()
             if (defaultSettings.direction == TOP_TO_BOTTOM || defaultSettings.direction == BOTTOM_TO_TOP) {
                 binding.mangaReaderRecycler.updatePadding(left = paddingPx, right = paddingPx)
             } else {
@@ -1806,7 +1987,7 @@ class MangaReaderActivity : AppCompatActivity() {
             binding.mangaReaderAutoScrollPlayBar.isVisible = enabled && defaultSettings.layout != PAGED
             if (enabled && defaultSettings.layout != PAGED) {
                 autoScrollHelper.speed = defaultSettings.autoScrollSpeed
-                autoScrollHelper.attach(binding.mangaReaderRecycler, defaultSettings.direction)
+                attachActiveAutoScroll()
                 autoScrollHelper.stop()
                 binding.autoScrollPlayPause.setImageResource(R.drawable.ic_round_play_arrow_24)
             } else {
@@ -1822,6 +2003,30 @@ class MangaReaderActivity : AppCompatActivity() {
         autoScrollHelper.speed = speed
     }
 
+    fun formatChapterTitle(number: String, title: String?): String {
+        val num = number.trim()
+        val t = title?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+
+        if (t == null) {
+            return if (num.startsWith("Chapter", ignoreCase = true)) num else "Chapter $num"
+        }
+
+        if (num.equals(t, ignoreCase = true)) {
+            return if (num.startsWith("Chapter", ignoreCase = true)) num else "Chapter $num"
+        }
+
+        if (num.contains(t, ignoreCase = true)) {
+            return if (num.startsWith("Chapter", ignoreCase = true)) num else "Chapter $num"
+        }
+
+        if (t.startsWith(num, ignoreCase = true) || t.startsWith("Chapter", ignoreCase = true)) {
+            return t
+        }
+
+        val prefix = if (num.startsWith("Chapter", ignoreCase = true)) num else "Chapter $num"
+        return "$prefix : $t"
+    }
+
     fun getChapterDisplayTitle(chap: MangaChapter?): String {
         if (chap == null) return ""
         val index = chaptersArr.indexOf(chap.uniqueNumber())
@@ -1829,12 +2034,7 @@ class MangaReaderActivity : AppCompatActivity() {
             val title = chaptersTitleArr.getOrNull(index)
             if (!title.isNullOrEmpty()) return title
         }
-        val t = chap.title
-        return if (!t.isNullOrEmpty() && t != "null") {
-            "Chapter ${chap.number} : $t"
-        } else {
-            "Chapter ${chap.number}"
-        }
+        return formatChapterTitle(chap.number, chap.title)
     }
 
     fun getFinishedChapterTitle(): String {
@@ -1928,37 +2128,78 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
+    private fun isMovingForward(
+        oldChapNum: Float?,
+        newChapNum: Float?,
+        oldIdx: Int,
+        newIdx: Int
+    ): Boolean =
+        if (oldChapNum != null && newChapNum != null && oldChapNum != newChapNum) {
+            newChapNum > oldChapNum
+        } else {
+            newIdx > oldIdx
+        }
+
+    private fun handlePreviousChapterProgressOnScroll(
+        oldChapter: MangaChapter,
+        oldChapNum: Float?,
+        newChapter: MangaChapter,
+        newChapNum: Float?
+    ) {
+        val oldIdx = chaptersArr.indexOf(oldChapter.uniqueNumber())
+        val newIdx = chaptersArr.indexOf(newChapter.uniqueNumber())
+        if (!isMovingForward(oldChapNum, newChapNum, oldIdx, newIdx)) return
+
+        PrefManager.setCustomVal("${media.id}_${oldChapter.number}", maxChapterPage)
+        val cleanOldChapNum = oldChapNum?.let {
+            if (it % 1 == 0f) it.toInt().toString() else it.toString()
+        }
+        cleanOldChapNum?.let { PrefManager.setCustomVal("${media.id}_$it", maxChapterPage) }
+
+        val incognito: Boolean = PrefManager.getVal(PrefName.Incognito)
+        if (!incognito && PrefManager.getCustomVal("${media.id}_save_progress", true) &&
+            (!media.isAdult || PrefManager.getVal<Boolean>(PrefName.UpdateForHReader))
+        ) {
+            val oldChapNumStr = cleanOldChapNum ?: oldChapter.number
+            if (oldChapNumStr.isNotEmpty()) {
+                updateProgress(media, oldChapNumStr)
+            }
+        }
+    }
+
+    private fun updateChapterUiAndSlider(cleanChapNum: String?, totalPages: Int, pageNum: Int) {
+        if (binding.mangaReaderChapterSelect.selectedItemPosition != currentChapterIndex && currentChapterIndex >= 0) {
+            binding.mangaReaderChapterSelect.setSelection(currentChapterIndex)
+        }
+
+        binding.mangaReaderNextChap.text =
+            chaptersTitleArr.getOrNull(currentChapterIndex + 1) ?: ""
+        binding.mangaReaderPrevChap.text =
+            chaptersTitleArr.getOrNull(currentChapterIndex - 1) ?: ""
+
+        maxChapterPage = totalPages.toLong()
+        PrefManager.setCustomVal("${media.id}_${chapter.number}_max", maxChapterPage)
+        cleanChapNum?.let { PrefManager.setCustomVal("${media.id}_${it}_max", maxChapterPage) }
+
+        if (totalPages > 1) {
+            binding.mangaReaderSlider.visibility = View.VISIBLE
+            binding.mangaReaderSlider.updateRangeAndValue(
+                to = maxChapterPage.toFloat(),
+                currentVal = pageNum.toFloat(),
+                from = 1f
+            )
+        } else {
+            binding.mangaReaderSlider.visibility = View.GONE
+        }
+    }
+
     internal fun onChapterScrolledTo(newChapter: MangaChapter, pageNum: Int, totalPages: Int) {
         if (newChapter.uniqueNumber() != chapter.uniqueNumber()) {
             val oldChapter = chapter
             val oldChapNum = MediaNameAdapter.findChapterNumber(oldChapter.number)
             val newChapNum = MediaNameAdapter.findChapterNumber(newChapter.number)
-            val oldIdx = chaptersArr.indexOf(oldChapter.uniqueNumber())
-            val newIdx = chaptersArr.indexOf(newChapter.uniqueNumber())
-            val isMovingForward = if (oldChapNum != null && newChapNum != null && oldChapNum != newChapNum) {
-                newChapNum > oldChapNum
-            } else {
-                newIdx > oldIdx
-            }
 
-            // Only mark previous chapter as read and sync progress if actually moving forward
-            if (isMovingForward) {
-                PrefManager.setCustomVal("${media.id}_${oldChapter.number}", maxChapterPage)
-                val cleanOldChapNum = oldChapNum?.let {
-                    if (it % 1 == 0f) it.toInt().toString() else it.toString()
-                }
-                cleanOldChapNum?.let { PrefManager.setCustomVal("${media.id}_$it", maxChapterPage) }
-
-                val incognito: Boolean = PrefManager.getVal(PrefName.Incognito)
-                if (!incognito && PrefManager.getCustomVal("${media.id}_save_progress", true)
-                    && if (media.isAdult) PrefManager.getVal(PrefName.UpdateForHReader) else true
-                ) {
-                    val oldChapNumStr = cleanOldChapNum ?: oldChapter.number
-                    if (oldChapNumStr.isNotEmpty()) {
-                        updateProgress(media, oldChapNumStr)
-                    }
-                }
-            }
+            handlePreviousChapterProgressOnScroll(oldChapter, oldChapNum, newChapter, newChapNum)
 
             chapter = newChapter
             appliedChapterKey = newChapter.uniqueNumber()
@@ -1973,29 +2214,7 @@ class MangaReaderActivity : AppCompatActivity() {
             }
             cleanChapNum?.let { PrefManager.setCustomVal("${media.id}_current_chp_num", it) }
 
-            if (binding.mangaReaderChapterSelect.selectedItemPosition != currentChapterIndex && currentChapterIndex >= 0) {
-                binding.mangaReaderChapterSelect.setSelection(currentChapterIndex)
-            }
-
-            binding.mangaReaderNextChap.text =
-                chaptersTitleArr.getOrNull(currentChapterIndex + 1) ?: ""
-            binding.mangaReaderPrevChap.text =
-                chaptersTitleArr.getOrNull(currentChapterIndex - 1) ?: ""
-
-            maxChapterPage = totalPages.toLong()
-            PrefManager.setCustomVal("${media.id}_${chapter.number}_max", maxChapterPage)
-            cleanChapNum?.let { PrefManager.setCustomVal("${media.id}_${it}_max", maxChapterPage) }
-
-            if (totalPages > 1) {
-                binding.mangaReaderSlider.visibility = View.VISIBLE
-                binding.mangaReaderSlider.updateRangeAndValue(
-                    to = maxChapterPage.toFloat(),
-                    currentVal = pageNum.toFloat(),
-                    from = 1f
-                )
-            } else {
-                binding.mangaReaderSlider.visibility = View.GONE
-            }
+            updateChapterUiAndSlider(cleanChapNum, totalPages, pageNum)
         }
 
         updatePageNumber(pageNum.toLong())
@@ -2022,28 +2241,21 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
-    private fun checkSmartDownloadManga(currentChapter: MangaChapter) {
-        if (!PrefManager.getVal<Boolean>(PrefName.SmartDownloadManga)) return
-        val downloadsManager = Injekt.get<DownloadsManager>()
-        val isCurrentDownloaded = downloadsManager.queryDownload(media.mainName(), currentChapter.number, MediaType.MANGA) ||
-                (model.mangaReadSources?.isDownloadedSource(media.selected?.sourceIndex ?: -1) == true)
-        if (!isCurrentDownloaded) return
+    private fun isChapterAlreadyQueued(chapter: MangaChapter): Boolean {
+        val title = media.mainName()
+        return MangaServiceDataSingleton.downloadQueue.any {
+            it.title == title && (it.chapter == chapter.number || it.chapter == chapter.title)
+        } || MangaServiceDataSingleton.currentTasks.any {
+            it.title == title && (it.chapter == chapter.number || it.chapter == chapter.title)
+        }
+    }
 
-        val nextIndex = currentChapterIndex + 1
-        if (nextIndex !in chaptersArr.indices) return
-        val nextChapterKey = chaptersArr[nextIndex]
-        val nextChapter = chapters[nextChapterKey] ?: media.manga?.chapters?.get(nextChapterKey) ?: return
-
-        if (downloadsManager.queryDownload(media.mainName(), nextChapter.number, MediaType.MANGA)) return
-        val isAlreadyQueued = MangaServiceDataSingleton.downloadQueue.any { it.title == media.mainName() && (it.chapter == nextChapter.number || it.chapter == nextChapter.title) } ||
-                MangaServiceDataSingleton.currentTasks.any { it.title == media.mainName() && (it.chapter == nextChapter.number || it.chapter == nextChapter.title) }
-        if (isAlreadyQueued) return
-
+    private fun enqueueSmartDownload(nextChapter: MangaChapter) {
         scope.launch(Dispatchers.IO) {
             try {
                 var parser = model.mangaReadSources?.get(media.selected?.sourceIndex ?: 0) as? DynamicMangaParser
                 if (parser == null) {
-                    parser = model.mangaReadSources?.list?.mapNotNull { it.get?.value as? DynamicMangaParser }?.firstOrNull()
+                    parser = model.mangaReadSources?.list?.mapNotNull { it.get.value as? DynamicMangaParser }?.firstOrNull()
                 }
                 val images = parser?.imageList(nextChapter.sChapter) ?: return@launch
                 if (images.isNotEmpty()) {
@@ -2069,7 +2281,25 @@ class MangaReaderActivity : AppCompatActivity() {
         }
     }
 
-    private fun Slider.updateRangeAndValue(to: Float, currentVal: Float, from: Float = 1f) {
+    private fun checkSmartDownloadManga(currentChapter: MangaChapter) {
+        if (!PrefManager.getVal<Boolean>(PrefName.SmartDownloadManga)) return
+        val downloadsManager = Injekt.get<DownloadsManager>()
+        val isCurrentDownloaded = downloadsManager.queryDownload(media.mainName(), currentChapter.number, MediaType.MANGA) ||
+                model.mangaReadSources?.isDownloadedSource(media.selected?.sourceIndex ?: -1) == true
+        if (!isCurrentDownloaded) return
+
+        val nextIndex = currentChapterIndex + 1
+        if (nextIndex !in chaptersArr.indices) return
+        val nextChapterKey = chaptersArr[nextIndex]
+        val nextChapter = chapters[nextChapterKey] ?: media.manga?.chapters?.get(nextChapterKey) ?: return
+
+        if (downloadsManager.queryDownload(media.mainName(), nextChapter.number, MediaType.MANGA)) return
+        if (isChapterAlreadyQueued(nextChapter)) return
+
+        enqueueSmartDownload(nextChapter)
+    }
+
+    private fun SliderHandle.updateRangeAndValue(to: Float, currentVal: Float, from: Float = 1f) {
         val safeTo = if (to >= from) to else from + 0.01f
         val safeVal = currentVal.coerceIn(from, safeTo)
 

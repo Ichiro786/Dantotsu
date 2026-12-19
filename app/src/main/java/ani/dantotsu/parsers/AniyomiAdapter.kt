@@ -3,17 +3,31 @@ package ani.dantotsu.parsers
 import android.content.Context
 import ani.dantotsu.FileUrl
 import ani.dantotsu.currContext
+import ani.dantotsu.media.Media
 import ani.dantotsu.media.MediaNameAdapter
 import ani.dantotsu.media.SubtitleDownloader
+import ani.dantotsu.media.anime.EpisodeAudioHelper
 import ani.dantotsu.media.manga.ImageData
 import ani.dantotsu.media.manga.MangaCache
 import ani.dantotsu.snackString
 import ani.dantotsu.util.Logger
+import io.github.exttracker.AnimeTrackerSearchSource
+import io.github.exttracker.TrackerSearchSource
+import io.github.exttracker.Trackers
+import eu.kanade.tachiyomi.source.ResolvableSource
+import eu.kanade.tachiyomi.source.online.UriType
+import kotlinx.coroutines.CancellationException
+import eu.kanade.tachiyomi.source.online.ResolvableSource as LegacyResolvableSource
 import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.Hoster.Companion.NO_HOSTER_LIST
+import eu.kanade.tachiyomi.animesource.model.HttpServer
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.copyFrom
 import eu.kanade.tachiyomi.animesource.model.SEpisode
@@ -34,7 +48,7 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.copyFrom
 import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.lang.awaitSingle
+import tachiyomi.core.util.lang.awaitSingle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -44,8 +58,6 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import ani.dantotsu.parsers.StreamHeaders.toFlatMap
-import eu.kanade.tachiyomi.animesource.model.Hoster
-import eu.kanade.tachiyomi.animesource.model.HttpServer
 import okhttp3.Request
 import org.json.JSONObject
 import uy.kohesive.injekt.Injekt
@@ -79,6 +91,25 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
         (extension.sources.firstOrNull() as? AnimeHttpSource)?.baseUrl ?: extension.sources.firstOrNull()?.name ?: ""
     override val isNSFW = extension.isNsfw
     override val icon = extension.icon
+
+    @Volatile
+    private var activeHttpServer: HttpServer? = null
+
+    private fun ensureHttpServerStarted(source: AnimeSource, video: Video): Video {
+        if (!video.usesHttpServer() || source !is AnimeHttpSource) return video
+        return synchronized(this) {
+            val server = activeHttpServer?.takeIf { it.isAlive } ?: source.createHttpServer()?.also {
+                runCatching {
+                    it.start()
+                    activeHttpServer = it
+                }.onFailure { err ->
+                    Logger.log("Failed to start extension HttpServer: ${err.message}")
+                }
+            }
+            val port = server?.listeningPort ?: 0
+            if (port > 0) video.copyHttpServer(port) else video
+        }
+    }
 
     private var userSelectDub: Boolean? = null
 
@@ -159,6 +190,83 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
     }
 
 
+    private suspend fun fetchSeasonEpisodes(
+        source: AnimeSource,
+        sAnime: SAnime,
+        seasons: List<SAnime>?,
+        parentTitle: String? = null,
+        depth: Int = 0
+    ): List<SEpisode> {
+        if (seasons.isNullOrEmpty()) {
+            val episodes = source.getEpisodeListCompat(sAnime)
+            if (!parentTitle.isNullOrBlank()) {
+                episodes.forEach { ep ->
+                    if (ep.scanlator.isNullOrBlank()) {
+                        ep.scanlator = parentTitle
+                    }
+                }
+            }
+            return episodes
+        }
+        val semaphore = Semaphore(3)
+        val allEpisodes = coroutineScope {
+            seasons.map { season ->
+                async {
+                    semaphore.withPermit {
+                        val seasonAnime = runCatching {
+                            if (source is AnimeHttpSource) source.getAnimeDetails(season) else season
+                        }.getOrDefault(season)
+                        val currentTitle = seasonAnime.title.ifBlank { null } ?: season.title
+                        val fullTitle = if (!parentTitle.isNullOrBlank()) "$parentTitle / $currentTitle" else currentTitle
+
+                        val subSeasons = if (depth < 5) {
+                            runCatching { source.getSeasonListCompat(seasonAnime) }.getOrNull()
+                        } else null
+
+                        if (!subSeasons.isNullOrEmpty()) {
+                            fetchSeasonEpisodes(source, seasonAnime, subSeasons, fullTitle, depth + 1)
+                        } else {
+                            val seasonEpisodes = runCatching {
+                                source.getEpisodeListCompat(seasonAnime)
+                            }.getOrDefault(emptyList())
+                            seasonEpisodes.forEach { ep ->
+                                if (ep.scanlator.isNullOrBlank()) {
+                                    ep.scanlator = fullTitle
+                                }
+                            }
+                            seasonEpisodes
+                        }
+                    }
+                }
+            }.awaitAll().flatten()
+        }
+        return if (allEpisodes.isEmpty()) {
+            source.getEpisodeListCompat(sAnime)
+        } else {
+            allEpisodes
+        }
+    }
+
+    private fun preprocessLoadedEpisodes(episodes: List<SEpisode>) {
+        episodes.forEach { ep ->
+            val normalizedName = ep.name.replace('\\', '/')
+            if (normalizedName.contains('/')) {
+                val parts = normalizedName.split('/').filter { it.isNotBlank() }
+                if (parts.size > 1) {
+                    if (ep.scanlator.isNullOrBlank()) {
+                        ep.scanlator = parts.dropLast(1).joinToString(" / ")
+                    }
+                    ep.name = parts.last()
+                }
+            }
+            val detected = MediaNameAdapter.findEpisodeNumber(ep.name)
+                ?: MediaNameAdapter.findEpisodeNumber(ep.url)
+            if (detected != null && (ep.episode_number <= 0f || ep.episode_number == -1f)) {
+                ep.episode_number = detected
+            }
+        }
+    }
+
     override suspend fun loadEpisodes(
         animeLink: String,
         extra: Map<String, String>?,
@@ -180,99 +288,12 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
                 source.getSeasonListCompat(sAnime)
             }.getOrNull()
 
-            val res = if (!seasons.isNullOrEmpty()) {
-                val semaphore = Semaphore(3)
-                val allEpisodes = coroutineScope {
-                    seasons.map { season ->
-                        async {
-                            semaphore.withPermit {
-                                val seasonAnime = runCatching {
-                                    if (source is AnimeHttpSource) source.getAnimeDetails(season) else season
-                                }.getOrDefault(season)
-                                val seasonEpisodes = runCatching {
-                                    source.getEpisodeListCompat(seasonAnime)
-                                }.getOrDefault(emptyList())
-                                seasonEpisodes.forEach { ep ->
-                                    if (ep.scanlator.isNullOrBlank()) {
-                                        ep.scanlator = seasonAnime.title.ifBlank { null } ?: season.title
-                                    }
-                                }
-                                seasonEpisodes
-                            }
-                        }
-                    }.awaitAll().flatten()
-                }
-                if (allEpisodes.isEmpty()) {
-                    source.getEpisodeListCompat(sAnime)
-                } else {
-                    allEpisodes
-                }
-            } else {
-                source.getEpisodeListCompat(sAnime)
-            }
-
-
-
+            val res = fetchSeasonEpisodes(source, sAnime, seasons)
             if (res.isEmpty()) return@withContext emptyList()
 
-            // Pre-process episodes: extract folder hierarchy for scanlator/season chips and detect true episode numbers
-            res.forEach { ep ->
-                val normalizedName = ep.name.replace('\\', '/')
-                if (normalizedName.contains('/')) {
-                    val parts = normalizedName.split('/').filter { it.isNotBlank() }
-                    if (parts.size > 1) {
-                        if (ep.scanlator.isNullOrBlank()) {
-                            ep.scanlator = parts.dropLast(1).joinToString(" / ")
-                        }
-                        ep.name = parts.last()
-                    }
-                }
-                val detected = MediaNameAdapter.findEpisodeNumber(ep.name)
-                    ?: MediaNameAdapter.findEpisodeNumber(ep.url)
-                if (detected != null && (ep.episode_number <= 0f || ep.episode_number == -1f)) {
-                    ep.episode_number = detected
-                }
-            }
+            preprocessLoadedEpisodes(res)
 
-            val sortedEpisodes = if (res.all { it.episode_number > 0f }) {
-                res.sortedBy { it.episode_number }
-            } else if (res[0].episode_number == -1f) {
-                val sortedByStringNumber = res.sortedBy {
-                    val number = it.episode_number.takeIf { n -> n > 0f }
-                        ?: MediaNameAdapter.findEpisodeNumber(it.name)
-                        ?: MediaNameAdapter.findEpisodeNumber(it.url)
-                        ?: Float.MAX_VALUE
-                    it.episode_number = number
-                    number
-                }
-                var incrementingNumber = 1f
-                sortedByStringNumber.map {
-                    if (it.episode_number == Float.MAX_VALUE) {
-                        it.episode_number = incrementingNumber++
-                    }
-                    it
-                }
-            } else if (episodesAreIncrementing(res)) {
-                res.sortedBy { it.episode_number }
-            } else {
-                var episodeCounter = 1f
-                val seasonGroups = res.groupBy { MediaNameAdapter.findSeasonNumber(it.name) ?: 0 }
-                seasonGroups.keys.sortedBy { it }.flatMap { season ->
-                    seasonGroups[season]?.sortedBy { it.episode_number }?.map { episode ->
-                        if (episode.episode_number <= 0f) {
-                            val potentialNumber = MediaNameAdapter.findEpisodeNumber(episode.name)
-                                ?: MediaNameAdapter.findEpisodeNumber(episode.url)
-                            if (potentialNumber != null) {
-                                episode.episode_number = potentialNumber
-                            } else {
-                                episode.episode_number = episodeCounter
-                            }
-                            episodeCounter++
-                        }
-                        episode
-                    } ?: emptyList()
-                }
-            }
+            val sortedEpisodes = sortLoadedEpisodes(res)
             return@withContext sortedEpisodes.map { sEpisodeToEpisode(it) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -315,7 +336,7 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
         return@withContext try {
             val videos = getVideoList(source, sEpisode)
             val sourceHeaders = sourceHeadersOf(source)
-            videos.map { videoToVideoServer(it, sourceHeaders) }
+            videos.map { videoToVideoServer(it, sourceHeaders, source) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -360,7 +381,7 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
                     async(Dispatchers.IO) {
                         semaphore.withPermit {
                             fetchHosterVideos(source, hoster).map { video ->
-                                resolveVideo(source, video).copy(
+                                tagHoster(hoster, resolveVideo(source, video)).copy(
                                     videoTitle = titleFor(hoster, video),
                                     initialized = true
                                 )
@@ -442,6 +463,15 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
         )
     }
 
+    /** Hoster-prefixed title, with the hoster name kept in memo for Video.hoster (upstream). */
+    private fun tagHoster(hoster: Hoster?, video: Video): Video {
+        val named = hoster != null && hoster.hosterName.isNotBlank() && hoster.hosterName != NO_HOSTER_LIST
+        return video.copy(
+            videoTitle = titleFor(hoster, video),
+            memo = if (named) JsonObject(video.memo + ("hoster" to JsonPrimitive(hoster!!.hosterName))) else video.memo,
+        )
+    }
+
     private fun titleFor(hoster: Hoster?, video: Video): String =
         if (hoster == null || hoster.hosterName.isBlank() || hoster.hosterName == NO_HOSTER_LIST) {
             video.videoTitle
@@ -462,15 +492,13 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
     private fun needsResolution(video: Video): Boolean =
         !video.initialized || !isRealUrl(video.videoUrl)
 
-    private suspend fun resolveVideo(
-        source: AnimeSource,
-        video: Video
-    ): Video = withContext(Dispatchers.IO) {
-        if (video.initialized && video.videoUrl.isNotEmpty() && video.videoUrl != "null") {
-            return@withContext video
-        }
+    private fun isFullyResolved(video: Video?): Boolean {
+        if (video == null) return false
+        val url = video.videoUrl
+        return url.isNotBlank() && url != "null"
+    }
 
-        // 1. Modern lib 16 API: call resolveVideo directly (avoids throwing UnsupportedOperationException from getVideoUrl)
+    private suspend fun tryModernResolve(source: AnimeSource, video: Video): Video? {
         val resolved = try {
             if (source is AnimeHttpSource) source.resolveVideo(video) else null
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -478,27 +506,41 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
         } catch (_: Throwable) {
             null
         }
+        return if (isFullyResolved(resolved)) resolved else null
+    }
 
-        if (resolved != null && resolved.videoUrl.isNotBlank() && resolved.videoUrl != "null") {
-            return@withContext resolved
+    private suspend fun tryLegacyResolve(source: AnimeSource, video: Video): Video? {
+        val newUrl = try {
+            if (source is AnimeHttpSource) source.getVideoUrl(video) else null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        return if (!newUrl.isNullOrEmpty() && newUrl != "null") {
+            video.copy(videoUrl = newUrl, initialized = true)
+        } else {
+            null
+        }
+    }
+
+    private suspend fun resolveVideo(
+        source: AnimeSource,
+        video: Video
+    ): Video = withContext(Dispatchers.IO) {
+        if (video.initialized && isFullyResolved(video)) {
+            return@withContext ensureHttpServerStarted(source, video)
         }
 
-        // 2. Legacy fallback for old sources: only call getVideoUrl if resolveVideo returned null and url is blank
-        if (video.videoUrl == "null" || video.videoUrl.isEmpty()) {
-            val newUrl = try {
-                if (source is AnimeHttpSource) source.getVideoUrl(video) else null
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
-            }
+        val modern = tryModernResolve(source, video)
+        if (modern != null) return@withContext ensureHttpServerStarted(source, modern)
 
-            if (!newUrl.isNullOrEmpty() && newUrl != "null") {
-                return@withContext video.copy(videoUrl = newUrl, initialized = true)
-            }
+        if (!isFullyResolved(video)) {
+            val legacy = tryLegacyResolve(source, video)
+            if (legacy != null) return@withContext ensureHttpServerStarted(source, legacy)
         }
 
-        return@withContext video
+        return@withContext ensureHttpServerStarted(source, video)
     }
 
     /** Resolves one video for [VideoServerPassthrough] (selected-only resolution). */
@@ -554,8 +596,8 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
         video: Video,
         sourceHeaders: Map<String, String>,
     ): VideoServerPassthrough {
-        val titled = video.copy(videoTitle = titleFor(hoster, video))
-        val server = videoToVideoServer(titled, sourceHeaders)
+        val titled = tagHoster(hoster, video)
+        val server = videoToVideoServer(titled, sourceHeaders, source)
         return VideoServerPassthrough(server).also { ext ->
             ext.sourceClient = sourceClientOf(source)
             ext.sourceHeaders = sourceHeaders
@@ -789,6 +831,23 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
         }
     }
 
+    override suspend fun autoSearch(mediaObj: Media): ShowResponse? {
+        loadSavedShowResponse(mediaObj.id)?.let { return super.autoSearch(mediaObj) }
+        val source = (extension.sources.getOrNull(sourceLanguage)
+            ?: extension.sources.firstOrNull()) as? AnimeTrackerSearchSource
+        if (source != null) {
+            setUserText("Searching by tracker : ${mediaObj.mainName()}")
+            val match = searchByTrackers(mediaObj, source.supportedTrackers) { tracker, externalId ->
+                convertAnimesPageToShowResponse(source.getAnimeByTrackerId(tracker, externalId, 1))
+            }
+            if (match != null) {
+                saveShowResponse(mediaObj.id, match)
+                return match
+            }
+        }
+        return super.autoSearch(mediaObj)
+    }
+
     override suspend fun search(query: String): List<ShowResponse> {
         val source = (extension.sources.getOrNull(sourceLanguage)
             ?: extension.sources.firstOrNull()) as? AnimeCatalogueSource
@@ -853,6 +912,8 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
         val preview = sEpisode.preview_url?.takeIf { it.isNotBlank() }?.let { url ->
             FileUrl(url, episodeImageHeaders)
         }
+        val audioInfo = EpisodeAudioHelper.parseSubDub(sEpisode)
+        val formattedDate = EpisodeAudioHelper.formatUploadDate(sEpisode.date_upload)
         return Episode(
             if (episodeNumberInt.toInt() != -1) {
                 if (sEpisode.episode_number % 1 == 0f) {
@@ -869,11 +930,18 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
             sEpisode.summary?.takeIf { it.isNotBlank() },
             sEpisode.fillermark,
             null,
-            sEpisode
+            sEpisode,
+            dateUpload = formattedDate,
+            hasSub = audioInfo.hasSub,
+            hasDub = audioInfo.hasDub,
         )
     }
 
-    private fun videoToVideoServer(video: Video, sourceHeaders: Map<String, String> = emptyMap()): VideoServer {
+    private fun videoToVideoServer(
+        video: Video,
+        sourceHeaders: Map<String, String> = emptyMap(),
+        source: AnimeSource? = null,
+    ): VideoServer {
         val targetUrl = video.videoUrl.takeIf { it.isNotBlank() && it != "null" }
             ?: video.url.takeIf { it.isNotBlank() && it != "null" }
             ?: ""
@@ -885,8 +953,51 @@ class DynamicAnimeParser(extension: AnimeExtension.Installed) : AnimeParser() {
             FileUrl(targetUrl, headersMap),
             null,
             video
-        )
+        ).also { it.source = source as? AnimeHttpSource }
     }
+
+    private fun sortLoadedEpisodes(res: List<SEpisode>): List<SEpisode> {
+        return if (res.all { it.episode_number > 0f }) {
+            res.sortedBy { it.episode_number }
+        } else if (res[0].episode_number == -1f) {
+            val sortedByStringNumber = res.sortedBy {
+                val number = it.episode_number.takeIf { n -> n > 0f }
+                    ?: MediaNameAdapter.findEpisodeNumber(it.name)
+                    ?: MediaNameAdapter.findEpisodeNumber(it.url)
+                    ?: Float.MAX_VALUE
+                it.episode_number = number
+                number
+            }
+            var incrementingNumber = 1f
+            sortedByStringNumber.map {
+                if (it.episode_number == Float.MAX_VALUE) {
+                    it.episode_number = incrementingNumber++
+                }
+                it
+            }
+        } else if (episodesAreIncrementing(res)) {
+            res.sortedBy { it.episode_number }
+        } else {
+            var episodeCounter = 1f
+            val seasonGroups = res.groupBy { MediaNameAdapter.findSeasonNumber(it.name) ?: 0 }
+            seasonGroups.keys.sortedBy { it }.flatMap { season ->
+                seasonGroups[season]?.sortedBy { it.episode_number }?.map { episode ->
+                    if (episode.episode_number <= 0f) {
+                        val potentialNumber = MediaNameAdapter.findEpisodeNumber(episode.name)
+                            ?: MediaNameAdapter.findEpisodeNumber(episode.url)
+                        if (potentialNumber != null) {
+                            episode.episode_number = potentialNumber
+                        } else {
+                            episode.episode_number = episodeCounter
+                        }
+                        episodeCounter++
+                    }
+                    episode
+                } ?: emptyList()
+            }
+        }
+    }
+
 }
 
 class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
@@ -983,7 +1094,17 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
             Logger.log("getMangaUpdate failed, using details + chapter list: ${e.message}")
             null
         }
-        if (update != null) return Pair(update.manga, update.chapters)
+        if (update != null) {
+            // tachiyomix 1.7 updates are lazy: fetch details and chapters together, each on its own
+            val (details, chapters) = coroutineScope {
+                val d = async { runCatching { update.manga() }.onFailure { if (it is CancellationException) throw it }.getOrNull() }
+                val c = async { runCatching { update.chapters() }.onFailure { if (it is CancellationException) throw it } }
+                d.await() to c.await()
+            }
+            // a failed chapter fetch falls through to getChapterList, which reports the source's error
+            chapters.getOrNull()?.let { return Pair(details, it) }
+            Logger.log("getMangaUpdate chapters failed, using details + chapter list: ${chapters.exceptionOrNull()?.message}")
+        }
         val details = try {
             source.getMangaDetails(sManga)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1028,7 +1149,7 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
             val res = source.getPageList(sChapter)
             // Page order is the list order (Mihon ignores Page.index), so re-index it.
             val reIndexedPages =
-                res.mapIndexed { index, page -> Page(index, page.url, page.imageUrl, page.uri) }
+                res.mapIndexed { index, page -> page.withIndex(index) }
             // Lets an expired image url be refreshed from this chapter's page list later.
             ani.dantotsu.media.manga.MangaImageFetcher.registerChapterPages(reIndexedPages, sChapter, source)
 
@@ -1058,7 +1179,7 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
                 Logger.log("source.name " + source.name)
                 val res = source.getPageList(sChapter)
                 val reIndexedPages =
-                    res.mapIndexed { index, page -> Page(index, page.url, page.imageUrl, page.uri) }
+                    res.mapIndexed { index, page -> page.withIndex(index) }
 
                 val semaphore = Semaphore(5)
                 val deferreds = reIndexedPages.map { page ->
@@ -1070,7 +1191,7 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
                                 page.imageUrl
                             }
                             val resolvedPage = if (imageUrl != page.imageUrl) {
-                                Page(page.index, page.url, imageUrl, page.uri)
+                                page.withIndex(page.index, imageUrl)
                             } else {
                                 page
                             }
@@ -1088,9 +1209,29 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
         }
     }
 
+    override suspend fun autoSearch(mediaObj: Media): ShowResponse? {
+        mediaObj.selected?.langIndex?.let { sourceLanguage = it }
+        loadSavedShowResponse(mediaObj.id)?.let { return super.autoSearch(mediaObj) }
+        val source = (extension.sources.getOrNull(sourceLanguage)
+            ?: extension.sources.firstOrNull()) as? TrackerSearchSource
+        if (source != null) {
+            setUserText("Searching by tracker : ${mediaObj.mainName()}")
+            val match = searchByTrackers(mediaObj, source.supportedTrackers) { tracker, externalId ->
+                convertMangasPageToShowResponse(source.getMangaByTrackerId(tracker, externalId, 1))
+            }
+            if (match != null) {
+                saveShowResponse(mediaObj.id, match)
+                return match
+            }
+        }
+        return super.autoSearch(mediaObj)
+    }
+
     override suspend fun search(query: String): List<ShowResponse> {
         val source = (extension.sources.getOrNull(sourceLanguage)
             ?: extension.sources.firstOrNull()) as? MangaSource ?: return emptyList()
+
+        resolveUrl(source, query)?.let { return listOf(it) }
 
         return try {
             val res = try {
@@ -1098,10 +1239,15 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e // don't retry a cancelled search through the Rx fallback
             } catch (e: Throwable) {
-                if (source is CatalogueSource) {
+                if (e is CancellationException) throw e
+                Logger.log("getSearchManga failed for ${source.name}: ${e.stackTraceToString()}")
+                if (source !is CatalogueSource) throw e
+                // Older Rx sources only; on a suspend-API source this hits a stub, so keep the real error
+                try {
                     source.fetchSearchManga(1, query, source.getFilterList()).awaitSingle()
-                } else {
-                    throw e
+                } catch (fallback: Throwable) {
+                    if (fallback is CancellationException) throw fallback
+                    throw e.apply { addSuppressed(fallback) }
                 }
             }
             Logger.log("res observable: $res")
@@ -1124,6 +1270,26 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
         }
     }
 
+
+    /** The manga a url from the source's own site points to, when the source can resolve it. */
+    private suspend fun resolveUrl(source: MangaSource, query: String): ShowResponse? {
+        val url = query.trim().takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return null
+        val manga = try {
+            when {
+                source is ResolvableSource && source.isResolvable(url) ->
+                    (source.resolve(url) as? ResolvableSource.Resource.Manga)?.manga
+                source is LegacyResolvableSource && source.getUriType(url) == UriType.Manga ->
+                    source.getManga(url)
+                else -> return null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.log("Resolving $url on ${source.name} failed: $e")
+            null
+        } ?: return null
+        return ShowResponse(manga.title, manga.url, manga.thumbnail_url.orEmpty(), manga)
+    }
 
     private fun convertMangasPageToShowResponse(mangasPage: MangasPage): List<ShowResponse> {
         // covers are often hotlink-protected: send the source's headers (Referer, UA)
@@ -1335,7 +1501,10 @@ class VideoServerPassthrough(private var videoServer: VideoServer) : VideoExtrac
     }
 
     private suspend fun replaceVideo(fresh: Video) {
-        val titled = fresh.copy(videoTitle = videoServer.video?.videoTitle ?: fresh.videoTitle)
+        val titled = fresh.copy(
+            videoTitle = videoServer.video?.videoTitle ?: fresh.videoTitle,
+            memo = videoServer.video?.memo ?: fresh.memo,
+        )
         val url = titled.videoUrl.takeIf { it.isNotBlank() && it != "null" } ?: titled.url
         videoServer = videoServer.copy(
             embed = FileUrl(url, StreamHeaders.merge(sourceHeaders, titled.headers.toFlatMap())),
@@ -1361,6 +1530,72 @@ class VideoServerPassthrough(private var videoServer: VideoServer) : VideoExtrac
         }
     }
 
+    private fun parseFormatFromQuery(query: String?, videoUrl: String): VideoType? {
+        if (query == null) return null
+        val queryPairs = query.split("&").mapNotNull {
+            val idx = it.indexOf("=")
+            if (idx != -1) {
+                val key = runCatching { java.net.URLDecoder.decode(it.substring(0, idx), "UTF-8") }.getOrNull() ?: ""
+                val value = runCatching { java.net.URLDecoder.decode(it.substring(idx + 1), "UTF-8") }.getOrNull() ?: ""
+                Pair(key, value)
+            } else null
+        }
+        val typeParam = queryPairs.find { it.first.equals("type", ignoreCase = true) }?.second ?: ""
+        if (typeParam.isNotBlank()) {
+            val f = getVideoType(typeParam)
+            if (f != null) return f
+        }
+        val targetParam = queryPairs.find { it.first == "url" || it.first == "file" }?.second ?: ""
+        if (targetParam.isNotBlank()) {
+            val f = getVideoType(targetParam)
+            if (f != null) return f
+        }
+        if (videoUrl.contains(".m3u8", ignoreCase = true) || query.contains(".m3u8", ignoreCase = true)) {
+            return VideoType.M3U8
+        }
+        return null
+    }
+
+    private fun parseFormatFromStream(urlObj: java.net.URL): VideoType? {
+        if (StreamTypeDetector.isLocalMp4(urlObj)) {
+            return VideoType.CONTAINER
+        }
+        if (StreamTypeDetector.isLocalhost(urlObj) && !StreamTypeDetector.isTorrentStream(urlObj)) {
+            return if (StreamTypeDetector.isLocalDash(urlObj)) VideoType.DASH else VideoType.M3U8
+        }
+        return null
+    }
+
+    private fun parseFormatFromTitle(aniVideo: Video): VideoType? {
+        val titleOrQuality = "${aniVideo.videoTitle} ${aniVideo.quality}"
+        return if (titleOrQuality.contains("hls", ignoreCase = true) || titleOrQuality.contains("m3u8", ignoreCase = true)) {
+            VideoType.M3U8
+        } else if (titleOrQuality.contains("dash", ignoreCase = true) || titleOrQuality.contains("mpd", ignoreCase = true)) {
+            VideoType.DASH
+        } else {
+            null
+        }
+    }
+
+    private fun determineVideoFormat(videoUrl: String, aniVideo: Video): VideoType {
+        try {
+            val urlObj = java.net.URL(videoUrl)
+            return getVideoType(urlObj.path)
+                ?: parseFormatFromQuery(urlObj.query, videoUrl)
+                ?: parseFormatFromStream(urlObj)
+                ?: parseFormatFromTitle(aniVideo)
+                ?: run {
+                    Logger.log("Unknown video format: $videoUrl")
+                    VideoType.CONTAINER
+                }
+        } catch (malformed: java.net.MalformedURLException) {
+            if (videoUrl.startsWith("magnet:") || videoUrl.endsWith(".torrent")) {
+                return VideoType.CONTAINER
+            }
+            throw malformed
+        }
+    }
+
     companion object {
         const val UNRESOLVED_PREFIX = "unresolved:"
     }
@@ -1374,88 +1609,25 @@ class VideoServerPassthrough(private var videoServer: VideoServer) : VideoExtrac
             ?: aniVideo.url.takeIf { it.isNotBlank() && it != "null" }
             ?: throw Exception("Video URL is null")
 
-        var format: VideoType?
+        val format = determineVideoFormat(videoUrl, aniVideo)
 
-        try {
-            val urlObj = URL(videoUrl)
-            val path = urlObj.path
-            val query = urlObj.query
-
-            format = getVideoType(path)
-
-            if (format == null && query != null) {
-                val queryPairs: List<Pair<String, String>> = query.split("&").mapNotNull {
-                    val idx = it.indexOf("=")
-                    if (idx != -1) {
-                        val key = runCatching { URLDecoder.decode(it.substring(0, idx), "UTF-8") }.getOrNull() ?: ""
-                        val value = runCatching { URLDecoder.decode(it.substring(idx + 1), "UTF-8") }.getOrNull() ?: ""
-                        Pair(key, value)
-                    } else null
-                }
-
-                val typeParam = queryPairs.find { it.first.equals("type", ignoreCase = true) }?.second ?: ""
-                if (typeParam.isNotBlank()) {
-                    format = getVideoType(typeParam)
-                }
-
-                if (format == null) {
-                    val targetParam = queryPairs.find { it.first == "url" || it.first == "file" }?.second ?: ""
-                    if (targetParam.isNotBlank()) {
-                        format = getVideoType(targetParam)
-                    }
-                }
-
-                if (format == null && (videoUrl.contains(".m3u8", ignoreCase = true) || query.contains(".m3u8", ignoreCase = true))) {
-                    format = VideoType.M3U8
-                }
-            }
-
-            if (format == null) {
-                if (StreamTypeDetector.isLocalMp4(urlObj)) {
-                    format = VideoType.CONTAINER
-                } else if (StreamTypeDetector.isLocalhost(urlObj) && !StreamTypeDetector.isTorrentStream(urlObj)) {
-                    if (StreamTypeDetector.isLocalDash(urlObj)) {
-                        format = VideoType.DASH
-                    } else {
-                        format = VideoType.M3U8
-                    }
-                }
-            }
-
-            if (format == null) {
-                val titleOrQuality = "${aniVideo.videoTitle} ${aniVideo.quality}"
-                if (titleOrQuality.contains("hls", ignoreCase = true) || titleOrQuality.contains("m3u8", ignoreCase = true)) {
-                    format = VideoType.M3U8
-                } else if (titleOrQuality.contains("dash", ignoreCase = true) || titleOrQuality.contains("mpd", ignoreCase = true)) {
-                    format = VideoType.DASH
-                }
-            }
-
-            // If the format is still undetermined, log an error
-            if (format == null) {
-                Logger.log("Unknown video format: $videoUrl")
-                format = VideoType.CONTAINER
-            }
-        } catch (malformed: MalformedURLException) {
-            if (videoUrl.startsWith("magnet:") || videoUrl.endsWith(".torrent"))
-                format = VideoType.CONTAINER
-            else
-                throw malformed
-        }
         // defaults are added by the player; here source.headers -> video.headers
         val headersMap: Map<String, String> =
             StreamHeaders.merge(sourceHeaders, aniVideo.headers.toFlatMap())
 
 
+        val hosterName = (aniVideo.memo["hoster"] as? JsonPrimitive)?.contentOrNull
         return Video(
             number,
-            format!!,
+            format,
             FileUrl(videoUrl, headersMap),
             null,
-            null,
+            hosterName,
             parseDrmInfo(aniVideo.internalData),
             preferred = aniVideo.preferred,
             mimeTypeHint = mimeTypeHintOf(aniVideo),
+            hoster = hosterName,
+            mpvArgs = aniVideo.mpvArgs
         )
     }
 
@@ -1472,7 +1644,7 @@ class VideoServerPassthrough(private var videoServer: VideoServer) : VideoExtrac
             (k == "force_mpegts" && v != "no" && v != "false" && v != "0") ||
                 ((k == "demuxer-lavf-format" || k == "f" || k == "format") && v == "mpegts")
         }
-        return if (forcesTs) androidx.media3.common.MimeTypes.VIDEO_MP2T else null
+        return if (forcesTs) "video/mp2t" else null
     }
 
     /**
@@ -1525,35 +1697,33 @@ class VideoServerPassthrough(private var videoServer: VideoServer) : VideoExtrac
         }.getOrNull()
     }
 
-    private fun getVideoType(fileName: String): VideoType? {
-        val type = when {
-            fileName.endsWith(".mp4", ignoreCase = true) || fileName.endsWith(
-                ".mkv",
-                ignoreCase = true
-            ) || fileName.endsWith(
-                ".webm",
-                ignoreCase = true
-            ) || fileName.contains("/mp4", ignoreCase = true) ||
-                    fileName.contains("format=mp4", ignoreCase = true) -> VideoType.CONTAINER
+    private fun isContainerFormat(name: String): Boolean {
+        val lower = name.lowercase(Locale.ROOT)
+        return lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
+                lower.contains("/mp4") || lower.contains("format=mp4")
+    }
 
-            fileName.endsWith(".m3u8", ignoreCase = true) ||
-                    fileName.contains(".m3u8", ignoreCase = true) ||
-                    fileName.contains("/m3u8", ignoreCase = true) ||
-                    fileName.contains("/pl/", ignoreCase = true) ||
-                    fileName.contains("/playlist/", ignoreCase = true) ||
-                    fileName.contains("/hls/", ignoreCase = true) ||
-                    fileName.contains("format=m3u8", ignoreCase = true) ||
-                    fileName.contains("type=m3u8", ignoreCase = true) ||
-                    fileName.equals("m3u8", ignoreCase = true) -> VideoType.M3U8
-            fileName.endsWith(".mpd", ignoreCase = true) ||
-                    fileName.contains(".mpd", ignoreCase = true) ||
-                    fileName.contains("/mpd", ignoreCase = true) ||
-                    fileName.contains("/dash/", ignoreCase = true) ||
-                    fileName.contains("format=mpd", ignoreCase = true) -> VideoType.DASH
+    private fun isM3u8Format(name: String): Boolean {
+        val lower = name.lowercase(Locale.ROOT)
+        if (lower == "m3u8" || lower.endsWith(".m3u8")) return true
+        val patterns = listOf(".m3u8", "/m3u8", "/pl/", "/playlist/", "/hls/", "format=m3u8", "type=m3u8")
+        return patterns.any { lower.contains(it) }
+    }
+
+    private fun isDashFormat(name: String): Boolean {
+        val lower = name.lowercase(Locale.ROOT)
+        if (lower.endsWith(".mpd")) return true
+        val patterns = listOf(".mpd", "/mpd", "/dash/", "format=mpd")
+        return patterns.any { lower.contains(it) }
+    }
+
+    private fun getVideoType(fileName: String): VideoType? {
+        return when {
+            isContainerFormat(fileName) -> VideoType.CONTAINER
+            isM3u8Format(fileName) -> VideoType.M3U8
+            isDashFormat(fileName) -> VideoType.DASH
             else -> null
         }
-
-        return type
     }
 
     @Suppress("unused")
@@ -1688,3 +1858,43 @@ private suspend fun AnimeSource.getSeasonListCompat(anime: SAnime): List<SAnime>
         runCatching { getSeasonList(anime) }.getOrDefault(emptyList())
     }
 }
+
+private suspend fun searchByTrackers(
+    mediaObj: Media,
+    supportedTrackers: Set<String>,
+    lookup: suspend (tracker: String, externalId: String) -> List<ShowResponse>,
+): ShowResponse? {
+    val knownTrackers = buildMap {
+        mediaObj.anilistId?.let { put(Trackers.ANILIST, it.toString()) }
+        mediaObj.idMAL?.takeIf { it > 0 }?.let { put(Trackers.MYANIMELIST, it.toString()) }
+    }
+    if (knownTrackers.isEmpty() || supportedTrackers.isEmpty()) return null
+
+    var attempts = 0
+    for (tracker in supportedTrackers) {
+        val externalId = knownTrackers[tracker] ?: continue
+        if (attempts >= 2) break
+        attempts++
+        try {
+            Logger.log("Tracker search: trying $tracker=$externalId")
+            val results = withContext(Dispatchers.IO) { lookup(tracker, externalId) }
+            if (results.isNotEmpty()) {
+                val first = results.first()
+                Logger.log("Tracker search ($tracker=$externalId) matched: ${first.name} (${first.link})")
+                return first
+            }
+            Logger.log("Tracker search ($tracker=$externalId): no match")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.log("Tracker search ($tracker=$externalId) failed: $e")
+            break
+        }
+    }
+    return null
+}
+
+/** A copy of [this] page at [index], keeping its music key and uri. */
+@Suppress("DEPRECATION")
+private fun Page.withIndex(index: Int, imageUrl: String? = this.imageUrl): Page =
+    Page(index, url, imageUrl, musicKey).also { it.uri = uri }

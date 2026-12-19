@@ -1,36 +1,13 @@
 package ani.dantotsu.media.anime.player
 
+import android.graphics.Typeface
 import android.net.Uri
 import android.util.Log
 import android.util.TypedValue
 import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.res.ResourcesCompat
-import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
-import androidx.media3.common.C
-import androidx.media3.common.C.TRACK_TYPE_TEXT
-import androidx.media3.common.Format
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.Tracks
-import androidx.media3.common.text.CueGroup
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.extractor.ExtractorsFactory
-import androidx.media3.extractor.text.DefaultSubtitleParserFactory
-import androidx.media3.extractor.text.SubtitleParser
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.CaptionStyleCompat
-import androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DEPRESSED
-import androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
-import androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_NONE
-import androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE
-import androidx.media3.ui.PlayerView
 import ani.dantotsu.R
 import ani.dantotsu.connections.subtitles.OpenSubRestItem
 import ani.dantotsu.connections.subtitles.OpenSubtitlesRestApi
@@ -42,7 +19,11 @@ import ani.dantotsu.defaultHeaders
 import ani.dantotsu.media.Media
 import ani.dantotsu.media.MediaDetailsViewModel
 import ani.dantotsu.media.anime.EpisodeSubtitleStore
-import ani.dantotsu.media.anime.ExoplayerView
+import ani.dantotsu.media.anime.MpvPlayerActivity
+import ani.dantotsu.media.anime.mpv.DantotsuPlayerView
+import ani.dantotsu.media.anime.mpv.ExternalSubtitle
+import ani.dantotsu.media.anime.mpv.MpvVideoView
+import ani.dantotsu.media.anime.mpv.SubtitleTrack
 import ani.dantotsu.others.LanguageMapper
 import ani.dantotsu.others.Xubtitle
 import ani.dantotsu.parsers.Subtitle
@@ -52,11 +33,6 @@ import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.snackString
 import ani.dantotsu.util.Logger
 import eu.kanade.tachiyomi.network.NetworkHelper
-import io.github.peerless2012.ass.media.AssHandler
-import io.github.peerless2012.ass.media.kt.withAssMkvSupport
-import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory
-import io.github.peerless2012.ass.media.type.AssRenderType
-import io.github.peerless2012.ass.media.widget.AssSubtitleView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -67,22 +43,15 @@ import uy.kohesive.injekt.api.get
 import java.io.File
 import java.net.URI
 import java.net.URLDecoder
-import java.util.ArrayDeque
 import java.util.Locale
 
-@UnstableApi
 class PlayerSubtitleManager(
     private val activity: AppCompatActivity,
-    private val playerView: PlayerView,
+    private val playerView: DantotsuPlayerView,
     private val customSubtitleView: Xubtitle,
     private val model: MediaDetailsViewModel,
-    private val getPlayer: () -> ExoPlayer?
+    private val getMpv: () -> MpvVideoView?
 ) {
-
-    var assHandler: AssHandler? = null
-        private set
-    var assSubtitleView: AssSubtitleView? = null
-        private set
 
     var subtitleDelayMs: Long = 0L
         private set
@@ -98,12 +67,21 @@ class PlayerSubtitleManager(
     private var currentActiveSubRawContent: String? = null
     private var currentActiveSubFormat: String = "SRT"
     private var currentActiveSubLang: String = ""
-    private var currentActiveSubMimeType: String = MimeTypes.APPLICATION_SUBRIP
+    private var currentActiveSubMimeType: String = MIME_SRT
     private var serverSubJob: Job? = null
 
     @Volatile var pendingSubtitleLabel: String? = null
+    @Volatile var pendingSubtitleUrl: String? = null
     @Volatile var pendingTrackId: String? = null
+    /** Default-language auto selection. Setting a new label (a new video) re-enables auto selection. */
     @Volatile var initialSubtitleLabel: String? = null
+        set(value) {
+            field = value
+            if (value != null) autoSelectSuppressed = false
+        }
+
+    /** True after the user picked "Subtitles Off": no track may be selected automatically until they pick one. */
+    @Volatile private var autoSelectSuppressed = false
 
     private val loadedFontNames = mutableSetOf<String>()
 
@@ -116,375 +94,177 @@ class PlayerSubtitleManager(
             serverSubJob?.cancel()
             return
         }
-        val formatStr = when (sub.type) {
-            SubtitleType.ASS -> "ASS"
-            SubtitleType.VTT -> "VTT"
-            SubtitleType.SRT -> "SRT"
-            else -> "SRT"
-        }
-        val mimeType = when (sub.type) {
-            SubtitleType.ASS -> MimeTypes.TEXT_SSA
-            SubtitleType.VTT -> MimeTypes.TEXT_VTT
-            SubtitleType.SRT -> MimeTypes.APPLICATION_SUBRIP
-            else -> MimeTypes.APPLICATION_SUBRIP
-        }
+        val formatStr = subtitleTypeToFormat(sub.type)
+        val mimeType = subtitleTypeToMime(sub.type)
         currentActiveSubFormat = formatStr
         currentActiveSubLang = sub.language
         currentActiveSubMimeType = mimeType
         activeSubtitleDisplayName = "${sub.language} [Server]"
         activeSubtitleId = sub.language
 
-        // Fetch and cache server subtitle text in background so delay/sync works for server subtitles
         serverSubJob?.cancel()
         val rawUrl = sub.file.url
         val resolvedUrl = resolveSubtitleUrl(rawUrl, "", "")
         if (resolvedUrl.isNotBlank()) {
-            serverSubJob = activity.lifecycleScope.launch(Dispatchers.IO) {
-                try {
-                    // Some extensions (KissKH) hand over subtitles they decrypted to a local
-                    // file:// path; OkHttp can't fetch those.
-                    val isLocalFile = resolvedUrl.startsWith("file:", ignoreCase = true) ||
-                        resolvedUrl.startsWith("/")
-                    val fetched: String? = if (isLocalFile) {
-                        val path = if (resolvedUrl.startsWith("/")) resolvedUrl
-                        else Uri.parse(resolvedUrl).path
-                        path?.let { File(it) }?.takeIf { it.isFile }?.readText()
-                    } else {
-                        val client = Injekt.get<NetworkHelper>().client
-                        val requestBuilder = Request.Builder().url(resolvedUrl)
-                        // one value per header name (defaults -> source -> video); addHeader
-                        // used to send two User-Agents when the extension set its own
-                        ani.dantotsu.parsers.StreamHeaders.merge(defaultHeaders, sub.file.headers)
-                            .forEach { (k, v) -> requestBuilder.header(k, v) }
-                        client.newCall(requestBuilder.build()).execute().use { response ->
-                            if (response.isSuccessful) response.body.string() else null
-                        }
-                    }
-                    run {
-                        run {
-                            val content = fetched
-                            if (!content.isNullOrBlank()) {
-                                val ext = when (formatStr) {
-                                    "ASS" -> "ass"
-                                    "VTT" -> "vtt"
-                                    else -> "srt"
-                                }
-                                val langName = sub.language
-                                val file = File(activity.cacheDir, "server_sub_${langName.hashCode()}.$ext")
-                                file.writeText(content)
-                                currentActiveSubFile = file
-                                currentActiveSubRawContent = content
+            fetchAndCacheServerSub(sub, resolvedUrl, formatStr)
+        }
+    }
 
-                                val effectiveDelay = subtitleDelayMs - audioDelayMs
-                                if (effectiveDelay != 0L) {
-                                    withContext(Dispatchers.Main) {
-                                        applyDelayInternal()
-                                    }
-                                }
+    private fun subtitleTypeToFormat(type: SubtitleType): String {
+        return when (type) {
+            SubtitleType.ASS -> "ASS"
+            SubtitleType.VTT -> "VTT"
+            SubtitleType.SRT -> "SRT"
+            else -> "SRT"
+        }
+    }
+
+    private fun subtitleTypeToMime(type: SubtitleType): String {
+        return when (type) {
+            SubtitleType.ASS -> MIME_ASS
+            SubtitleType.VTT -> MIME_VTT
+            SubtitleType.SRT -> MIME_SRT
+            else -> MIME_SRT
+        }
+    }
+
+    private fun fetchAndCacheServerSub(sub: Subtitle, resolvedUrl: String, formatStr: String) {
+        serverSubJob = activity.lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                // Some extensions (KissKH) hand over subtitles they decrypted to a local
+                // file:// path; OkHttp can't fetch those.
+                val isLocalFile = resolvedUrl.startsWith("file:", ignoreCase = true) || resolvedUrl.startsWith("/")
+                val fetched: String? = if (isLocalFile) {
+                    val path = if (resolvedUrl.startsWith("/")) resolvedUrl else Uri.parse(resolvedUrl).path
+                    path?.let { File(it) }?.takeIf { it.isFile }?.readText()
+                } else {
+                    val client = Injekt.get<NetworkHelper>().client
+                    val requestBuilder = Request.Builder().url(resolvedUrl)
+                    // one value per header name (defaults -> source -> video); addHeader sent two
+                    // User-Agents when the extension set its own
+                    ani.dantotsu.parsers.StreamHeaders.merge(defaultHeaders, sub.file.headers)
+                        .forEach { (k, v) -> requestBuilder.header(k, v) }
+                    client.newCall(requestBuilder.build()).execute().use { response ->
+                        if (response.isSuccessful) response.body.string() else null
+                    }
+                }
+                run {
+                    run {
+                        val content = fetched
+                        if (!content.isNullOrBlank()) {
+                            val ext = when (formatStr) {
+                                "ASS" -> "ass"
+                                "VTT" -> "vtt"
+                                else -> "srt"
                             }
+                            val file = File(activity.cacheDir, "server_sub_${sub.language.hashCode()}.$ext")
+                            file.writeText(content)
+                            currentActiveSubFile = file
+                            currentActiveSubRawContent = content
                         }
                     }
-                } catch (e: Exception) {
-                    Logger.log("PlayerSubtitleManager: Server sub cache error: ${e.message}")
                 }
+            } catch (e: Exception) {
+                Logger.log("PlayerSubtitleManager: Server sub cache error: ${e.message}")
+            }
+        }
+    }
+
+    /** Translates the currently active external/server subtitle and loads the result as a new track. */
+    fun translateActiveSubtitle(
+        targetLang: String,
+        targetName: String,
+        onProgress: (Float) -> Unit,
+        onFinished: () -> Unit
+    ) {
+        val raw = currentActiveSubRawContent
+        if (raw.isNullOrBlank()) {
+            snackString("Pick an external or server subtitle first (embedded tracks can't be translated)", activity)
+            onFinished()
+            return
+        }
+        val format = currentActiveSubFormat
+        val mime = currentActiveSubMimeType
+        val sourceName = activeSubtitleDisplayName?.takeIf { it.isNotBlank() } ?: "Subtitle"
+        activity.lifecycleScope.launch {
+            try {
+                val ext = format.lowercase(Locale.ROOT).takeIf { it in setOf("srt", "vtt", "ass") } ?: "srt"
+                val file = File(activity.cacheDir, "translated_${targetLang}_${raw.hashCode()}.$ext")
+                // Re-selecting a language that was already translated is instant.
+                if (!file.exists() || file.length() == 0L) {
+                    val translated = SubtitleTranslator.translate(raw, format, targetLang, onProgress)
+                    withContext(Dispatchers.IO) { file.writeText(translated) }
+                }
+                applySubtitleFromFile(
+                    file = file,
+                    lang = targetLang,
+                    mimeType = mime,
+                    displayName = "$sourceName → $targetName",
+                    id = file.name,
+                    provider = "Translated"
+                )
+            } catch (e: Exception) {
+                Logger.log(e)
+                snackString("Translation failed: ${e.message}", activity)
+            } finally {
+                onFinished()
             }
         }
     }
 
     fun setSubtitleDelay(delayMs: Long) {
         subtitleDelayMs = delayMs
+        getMpv()?.setSubDelaySeconds(delayMs / 1000.0)
         Logger.log("PlayerSubtitleManager: Subtitle delay set to ${delayMs}ms")
-        applyDelayInternal()
     }
 
     fun setAudioDelay(delayMs: Long) {
         audioDelayMs = delayMs
+        getMpv()?.setAudioDelaySeconds(delayMs / 1000.0)
         Logger.log("PlayerSubtitleManager: Audio delay set to ${delayMs}ms")
-        applyDelayInternal()
-    }
-
-    private val srtVttRegex = Regex("""^(\d{1,2}:\d{2}:\d{2}[,\.]\d{3}|\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,\.]\d{3}|\d{2}:\d{2}[,\.]\d{3})(.*)$""")
-    private val assDialogueRegex = Regex("""^(Dialogue:\s*[^,]+,)(\d+:\d{2}:\d{2}\.\d{2}),(\d+:\d{2}:\d{2}\.\d{2})(,.*)$""", RegexOption.IGNORE_CASE)
-
-    private fun applyDelayInternal() {
-        val rawContent = currentActiveSubRawContent
-        val file = currentActiveSubFile
-        val effectiveDelay = subtitleDelayMs - audioDelayMs
-        val lang = currentActiveSubLang
-        val mimeType = currentActiveSubMimeType
-        val format = currentActiveSubFormat
-
-        if (rawContent != null && file != null) {
-            activity.lifecycleScope.launch(Dispatchers.IO) {
-                try {
-                    // Clean up previous shifted files on background thread
-                    activity.cacheDir.listFiles()?.filter {
-                        it.isFile && it.name.startsWith("shifted_${file.nameWithoutExtension}_")
-                    }?.forEach { it.delete() }
-
-                    if (effectiveDelay == 0L) {
-                        withContext(Dispatchers.Main) {
-                            applyShiftedSubtitle(file, lang, mimeType, isShifted = false)
-                        }
-                        return@launch
-                    }
-                    val shiftedContent = shiftSubtitleTimestamps(rawContent, format, effectiveDelay)
-                    val ext = file.extension.ifBlank { "srt" }
-                    val shiftedFile = File(activity.cacheDir, "shifted_${file.nameWithoutExtension}_${effectiveDelay}.$ext")
-                    shiftedFile.writeText(shiftedContent)
-
-                    withContext(Dispatchers.Main) {
-                        applyShiftedSubtitle(shiftedFile, lang, mimeType, isShifted = true)
-                    }
-                } catch (e: Exception) {
-                    Logger.log("PlayerSubtitleManager: Failed to shift subtitle: ${e.message}")
-                }
-            }
-        } else if (serverSubJob?.isActive == true) {
-            Logger.log("PlayerSubtitleManager: Subtitle caching in progress; will apply ${effectiveDelay}ms once cached")
-        }
-    }
-
-    fun shiftSubtitleTimestamps(content: String, format: String, delayMs: Long): String {
-        if (delayMs == 0L) return content
-
-        fun shiftSrtVttTime(timeStr: String): String {
-            val isComma = timeStr.contains(",")
-            val delimiter = if (isComma) "," else "."
-            val cleanStr = timeStr.trim().replace(",", ".")
-            val parts = cleanStr.split(":", ".")
-            val hours: Long
-            val mins: Long
-            val secs: Long
-            val millis: Long
-            if (parts.size == 4) {
-                hours = parts[0].toLongOrNull() ?: 0L
-                mins = parts[1].toLongOrNull() ?: 0L
-                secs = parts[2].toLongOrNull() ?: 0L
-                millis = parts[3].padEnd(3, '0').take(3).toLongOrNull() ?: 0L
-            } else if (parts.size == 3) {
-                hours = 0L
-                mins = parts[0].toLongOrNull() ?: 0L
-                secs = parts[1].toLongOrNull() ?: 0L
-                millis = parts[2].padEnd(3, '0').take(3).toLongOrNull() ?: 0L
-            } else return timeStr
-
-            val totalMs = (hours * 3600000L) + (mins * 60000L) + (secs * 1000L) + millis
-            val newTotalMs = (totalMs + delayMs).coerceAtLeast(0L)
-
-            val newHours = newTotalMs / 3600000L
-            val newMins = (newTotalMs % 3600000L) / 60000L
-            val newSecs = (newTotalMs % 60000L) / 1000L
-            val newMillis = newTotalMs % 1000L
-
-            return "%02d:%02d:%02d%s%03d".format(newHours, newMins, newSecs, delimiter, newMillis)
-        }
-
-        fun shiftAssTime(timeStr: String): String {
-            val parts = timeStr.trim().split(":", ".")
-            if (parts.size != 4) return timeStr
-            val hours = parts[0].toLongOrNull() ?: 0L
-            val mins = parts[1].toLongOrNull() ?: 0L
-            val secs = parts[2].toLongOrNull() ?: 0L
-            val centis = parts[3].padEnd(2, '0').take(2).toLongOrNull() ?: 0L
-
-            val totalMs = (hours * 3600000L) + (mins * 60000L) + (secs * 1000L) + (centis * 10L)
-            val newTotalMs = (totalMs + delayMs).coerceAtLeast(0L)
-
-            val newHours = newTotalMs / 3600000L
-            val newMins = (newTotalMs % 3600000L) / 60000L
-            val newSecs = (newTotalMs % 60000L) / 1000L
-            val newCentis = (newTotalMs % 1000L) / 10L
-
-            return "%d:%02d:%02d.%02d".format(newHours, newMins, newSecs, newCentis)
-        }
-
-        return when (format.uppercase(Locale.ROOT)) {
-            "ASS", "SSA" -> {
-                content.lines().joinToString("\n") { line ->
-                    val match = assDialogueRegex.find(line.trim())
-                    if (match != null) {
-                        val prefix = match.groupValues[1]
-                        val start = shiftAssTime(match.groupValues[2])
-                        val end = shiftAssTime(match.groupValues[3])
-                        val suffix = match.groupValues[4]
-                        "$prefix$start,$end$suffix"
-                    } else {
-                        line
-                    }
-                }
-            }
-            else -> {
-                content.lines().joinToString("\n") { line ->
-                    val trimmed = line.trim()
-                    val match = srtVttRegex.find(trimmed)
-                    if (match != null) {
-                        val start = shiftSrtVttTime(match.groupValues[1])
-                        val end = shiftSrtVttTime(match.groupValues[2])
-                        val extra = match.groupValues[3]
-                        "$start --> $end$extra"
-                    } else {
-                        line
-                    }
-                }
-            }
-        }
-    }
-
-    private fun applyShiftedSubtitle(file: File, lang: String, mimeType: String, isShifted: Boolean) {
-        val player = getPlayer() ?: return
-        val currentMediaItem = player.currentMediaItem ?: return
-
-        val shiftedTrackId = if (isShifted) "shifted_sub_${System.currentTimeMillis()}" else file.name
-        val baseLabel = activeSubtitleDisplayName ?: if (lang.isNotBlank() && lang != "und") lang else "Subtitle"
-        val effectiveDelay = subtitleDelayMs - audioDelayMs
-        val label = if (isShifted) {
-            val sign = if (effectiveDelay >= 0) "+" else ""
-            "[Sync] $baseLabel (${sign}${effectiveDelay}ms)"
-        } else {
-            baseLabel
-        }
-
-        val subUri = Uri.fromFile(file)
-        val subConfig = MediaItem.SubtitleConfiguration.Builder(subUri)
-            .setMimeType(mimeType)
-            .setLanguage(lang.ifBlank { "und" })
-            .setLabel(label)
-            .setId(shiftedTrackId)
-            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
-            .build()
-
-        val existingSubtitles = currentMediaItem.localConfiguration?.subtitleConfigurations
-            ?.filter { it.id != null && !it.id!!.startsWith("shifted_sub_") && it.id != "shifted_active_sub" }
-            ?.toMutableList() ?: mutableListOf()
-
-        if (isShifted) {
-            existingSubtitles.add(subConfig)
-        }
-
-        pendingTrackId = shiftedTrackId
-        pendingSubtitleLabel = label
-        val currentPos = player.currentPosition
-
-        val exoActivity = activity as? ExoplayerView
-        if (exoActivity != null) {
-            exoActivity.playerManager.applyUpdatedSubtitles(existingSubtitles, currentPos)
-        } else {
-            val newMediaItem = currentMediaItem.buildUpon()
-                .setSubtitleConfigurations(existingSubtitles)
-                .build()
-            player.setMediaItem(newMediaItem, currentPos)
-            player.prepare()
-            player.play()
-        }
-    }
-
-    private var activeSubtitles = ArrayDeque<String>(3)
-    private var lastSubtitle: String? = null
-    private var lastPosition: Long = 0
-
-    fun initAssHandler() {
-        if (assHandler == null) {
-            Logger.log("Libass: Creating AssHandler with OVERLAY_OPEN_GL")
-            assHandler = AssHandler(AssRenderType.OVERLAY_OPEN_GL)
-            val contentFrame = playerView.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
-            val assView = AssSubtitleView(activity, assHandler!!)
-            assView.layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            contentFrame?.addView(assView)
-            assSubtitleView = assView
-            loadLocalFonts()
-        }
     }
 
     fun loadLocalFonts() {
-        val handler = assHandler ?: return
         runCatching {
+            val targetFontsDir = File(activity.filesDir, "mpv_config/fonts").apply { mkdirs() }
             val fontDirs = buildList {
-                add(java.io.File(activity.filesDir, "mpv/fonts"))
-                add(java.io.File(activity.filesDir, "fonts"))
+                add(File(activity.filesDir, "mpv/fonts"))
+                add(File(activity.filesDir, "fonts"))
                 activity.cacheDir.listFiles()?.forEach { dir ->
                     if (dir.isDirectory && dir.name.contains("font", ignoreCase = true)) {
                         add(dir)
                     }
                 }
             }
-            // Walking the font dirs and reading the files (CJK fonts are 10-20 MB) happened on
-            // the main thread while the player opened. Read them on a background thread and hand
-            // the bytes to libass on the main thread (the handler is used from there).
-            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-            Thread {
-                val fonts = mutableListOf<Pair<String, ByteArray>>()
-                runCatching {
-                    fontDirs.forEach { dir ->
-                        if (dir.isDirectory) {
-                            dir.walkTopDown()
-                                .filter { it.isFile && (it.extension.equals("ttf", true) || it.extension.equals("otf", true) || it.extension.equals("ttc", true)) }
-                                .forEach { file ->
-                                    if (synchronized(loadedFontNames) { loadedFontNames.add(file.name) }) {
-                                        fonts += file.name to file.readBytes()
-                                    }
-                                }
+            fontDirs.forEach { dir ->
+                if (dir.isDirectory) {
+                    dir.walkTopDown()
+                        .filter {
+                            it.isFile && (
+                                it.extension.equals("ttf", true) ||
+                                    it.extension.equals("otf", true) ||
+                                    it.extension.equals("ttc", true)
+                                )
                         }
-                    }
-                }
-                if (fonts.isNotEmpty()) mainHandler.post {
-                    if (assHandler !== handler) return@post
-                    fonts.forEach { (name, bytes) -> runCatching { handler.addFont(name, bytes) } }
-                }
-            }.start()
-        }
-    }
-
-    fun createExtractorsFactory(): ExtractorsFactory {
-        initAssHandler()
-        val handler = assHandler!!
-        val assSubtitleParserFactory = AssSubtitleParserFactory(handler)
-        val compositeParserFactory = createSubtitleParserFactory()
-        val defaultExtractorsFactory = DefaultExtractorsFactory()
-            .setTsExtractorFlags(
-                androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
-                androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
-            )
-            .setTsExtractorTimestampSearchBytes(1500 * androidx.media3.extractor.ts.TsExtractor.TS_PACKET_SIZE)
-            .setMp4ExtractorFlags(androidx.media3.extractor.mp4.Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
-            // FLAG_DISABLE_SEEK_FOR_CUES used to be set here: without the Cues index an MKV is
-            // not seekable (resume position and every seek restarted from the beginning).
-            .setSubtitleParserFactory(compositeParserFactory)
-        return defaultExtractorsFactory.withAssMkvSupport(assSubtitleParserFactory, handler)
-    }
-
-    fun createSubtitleParserFactory(): SubtitleParser.Factory {
-        initAssHandler()
-        val handler = assHandler!!
-        val assFactory = AssSubtitleParserFactory(handler)
-        val defaultFactory = DefaultSubtitleParserFactory()
-        return object : SubtitleParser.Factory {
-            override fun supportsFormat(format: Format): Boolean {
-                return assFactory.supportsFormat(format) || defaultFactory.supportsFormat(format)
-            }
-
-            override fun getCueReplacementBehavior(format: Format): Int {
-                return if (assFactory.supportsFormat(format)) {
-                    assFactory.getCueReplacementBehavior(format)
-                } else {
-                    defaultFactory.getCueReplacementBehavior(format)
-                }
-            }
-
-            override fun create(format: Format): SubtitleParser {
-                return if (assFactory.supportsFormat(format)) {
-                    assFactory.create(format)
-                } else {
-                    defaultFactory.create(format)
+                        .forEach { file ->
+                            if (loadedFontNames.add(file.name)) {
+                                val dest = File(targetFontsDir, file.name)
+                                if (!dest.exists() || dest.length() != file.length()) {
+                                    file.copyTo(dest, overwrite = true)
+                                }
+                            }
+                        }
                 }
             }
         }
     }
 
     companion object {
+        const val MIME_VTT = "text/vtt"
+        const val MIME_ASS = "text/x-ssa"
+        const val MIME_TTML = "application/ttml+xml"
+        const val MIME_SRT = "application/x-subrip"
+
         private val LOOPBACK = setOf("127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0")
         private fun String.isHttp() = startsWith("http://", true) || startsWith("https://", true)
 
@@ -533,63 +313,70 @@ class PlayerSubtitleManager(
         }
     }
 
-    fun buildSubtitleConfigurations(
+    private fun isForcedOrSignsLabel(label: String?): Boolean {
+        if (label.isNullOrBlank()) return false
+        return Regex("""(?i)\b(forced|signs(?:\s*(?:&|and)?\s*songs?)?|songs?)\b""").containsMatchIn(label)
+    }
+
+    private fun isTargetSubtitleMatch(language: String, targetLabel: String?): Boolean {
+        if (targetLabel.isNullOrBlank()) return false
+        if (language.equals(targetLabel, ignoreCase = true) || language.contains(targetLabel, ignoreCase = true)) return true
+        if (targetLabel.equals("English", ignoreCase = true) ||
+            Regex("""(?i)^en(?:g)?$""").matches(targetLabel.trim())
+        ) {
+            if (language.contains("English", ignoreCase = true) || language.contains("Eng", ignoreCase = true)) return true
+            return Regex("""(?i)(?:^|[^a-zA-Z])(en|eng)(?:[^a-zA-Z]|$)""").containsMatchIn(language)
+        }
+        return false
+    }
+
+    private fun selectPreferredServerSubtitle(subtitles: List<Subtitle>, targetLabel: String?): Subtitle? {
+        if (targetLabel.isNullOrBlank() || subtitles.isEmpty()) return null
+        val wantForced = isForcedOrSignsLabel(targetLabel)
+        val nonForced = if (wantForced) subtitles else subtitles.filterNot { isForcedOrSignsLabel(it.language) }
+        return nonForced.firstOrNull { it.language.equals(targetLabel, ignoreCase = true) }
+            ?: nonForced.firstOrNull { isTargetSubtitleMatch(it.language, targetLabel) }
+            ?: subtitles.firstOrNull { it.language.equals(targetLabel, ignoreCase = true) }
+            ?: subtitles.firstOrNull { isTargetSubtitleMatch(it.language, targetLabel) }
+    }
+
+    fun buildExternalSubtitles(
         subtitles: List<Subtitle>,
         embedUrl: String,
         currentVideoUrl: String,
         hasExtSubtitles: Boolean,
         defaultSubLanguage: String? = null
-    ): List<MediaItem.SubtitleConfiguration> {
+    ): List<ExternalSubtitle> {
         loadLocalFonts()
         val targetLabel = defaultSubLanguage ?: initialSubtitleLabel
-        return subtitles.mapIndexed { index, subtitle ->
-            val subtitleUrl = if (!hasExtSubtitles) currentVideoUrl else subtitle.file.url
-            val resolvedSubtitleUrl = unwrapProxyUrl(resolveSubtitleUrl(subtitleUrl, embedUrl, currentVideoUrl))
-            val subtitleId = buildSubtitleId(index, subtitle.language, resolvedSubtitleUrl)
+        val disableAutoSelect = targetLabel.isNullOrBlank() || targetLabel.equals("None", ignoreCase = true)
+        val preferredSub = if (pendingSubtitleLabel == null && !disableAutoSelect) {
+            selectPreferredServerSubtitle(subtitles, targetLabel)
+        } else {
+            null
+        }
+        return subtitles.mapIndexedNotNull { index, subtitle ->
+            val rawUrl = if (!hasExtSubtitles) currentVideoUrl else subtitle.file.url
+            if (rawUrl.isBlank()) return@mapIndexedNotNull null
+            val resolvedSubtitleUrl = unwrapProxyUrl(resolveSubtitleUrl(rawUrl, embedUrl, currentVideoUrl))
             val subtitleLangCodeRaw = LanguageMapper.getLanguageCode(subtitle.language)
             val subtitleLanguageCode =
                 subtitleLangCodeRaw.takeUnless { it.equals("all", ignoreCase = true) || it.isBlank() } ?: "und"
-            val subtitleMime = when (subtitle.type) {
-                SubtitleType.VTT -> MimeTypes.TEXT_VTT
-                SubtitleType.ASS -> MimeTypes.TEXT_SSA
-                SubtitleType.SRT -> MimeTypes.APPLICATION_SUBRIP
-                SubtitleType.UNKNOWN -> {
-                    Logger.log("Warning: subtitle type unknown for '$resolvedSubtitleUrl', defaulting to SRT")
-                    MimeTypes.APPLICATION_SUBRIP
-                }
+            if (preferredSub === subtitle && pendingSubtitleLabel == null) {
+                pendingSubtitleLabel = subtitle.language
+                pendingSubtitleUrl = resolvedSubtitleUrl
             }
-            val isMatch = targetLabel != null && (
-                subtitle.language.equals(targetLabel, ignoreCase = true) ||
-                subtitle.language.contains(targetLabel, ignoreCase = true) ||
-                (targetLabel.equals("English", ignoreCase = true) && (
-                    subtitle.language.contains("Eng", ignoreCase = true) ||
-                    Regex("""(?i)(?:^|[^a-zA-Z])(en|eng)(?:[^a-zA-Z]|$)""").containsMatchIn(subtitle.language)
-                ))
+            ExternalSubtitle(
+                url = resolvedSubtitleUrl,
+                headers = subtitle.file.headers,
+                language = subtitleLanguageCode,
+                label = subtitle.language.ifBlank { "Track ${index + 1}" }
             )
-            val isDefaultSelection = isMatch || (targetLabel == null && index == 0)
-            MediaItem.SubtitleConfiguration.Builder(resolvedSubtitleUrl.toUri())
-                .setMimeType(subtitleMime)
-                .setId(subtitleId)
-                .setLanguage(subtitleLanguageCode)
-                .setLabel(subtitle.language)
-                .setSelectionFlags(if (isDefaultSelection) C.SELECTION_FLAG_DEFAULT else 0)
-                .build()
         }
     }
 
-    fun setupSubFormatting(playerView: PlayerView) {
-        val primaryColor = PrefManager.getVal<Int>(PrefName.PrimaryColor)
-        val secondaryColor = PrefManager.getVal<Int>(PrefName.SecondaryColor)
-        val outline = when (PrefManager.getVal<Int>(PrefName.Outline)) {
-            0 -> EDGE_TYPE_OUTLINE
-            1 -> EDGE_TYPE_DEPRESSED
-            2 -> EDGE_TYPE_DROP_SHADOW
-            3 -> EDGE_TYPE_NONE
-            else -> EDGE_TYPE_OUTLINE
-        }
-        val subBackground = PrefManager.getVal<Int>(PrefName.SubBackground)
-        val subWindow = PrefManager.getVal<Int>(PrefName.SubWindow)
-        val font = when (PrefManager.getVal<Int>(PrefName.Font)) {
+    private fun resolveSubtitleFont(): Typeface? {
+        return when (PrefManager.getVal<Int>(PrefName.Font)) {
             0 -> ResourcesCompat.getFont(activity, R.font.poppins_semi_bold)
             1 -> ResourcesCompat.getFont(activity, R.font.poppins_bold)
             2 -> ResourcesCompat.getFont(activity, R.font.poppins)
@@ -599,28 +386,11 @@ class PlayerSubtitleManager(
             6 -> ResourcesCompat.getFont(activity, R.font.blocky)
             else -> ResourcesCompat.getFont(activity, R.font.poppins_semi_bold)
         }
-        val fontSize = PrefManager.getVal<Int>(PrefName.FontSize).toFloat()
+    }
 
-        playerView.subtitleView?.let { subtitles ->
-            subtitles.setApplyEmbeddedStyles(false)
-            subtitles.setApplyEmbeddedFontSizes(false)
-            subtitles.setStyle(
-                CaptionStyleCompat(
-                    primaryColor,
-                    subBackground,
-                    subWindow,
-                    outline,
-                    secondaryColor,
-                    font
-                )
-            )
-            subtitles.alpha = when (PrefManager.getVal<Boolean>(PrefName.Subtitles)) {
-                true -> PrefManager.getVal(PrefName.SubAlpha)
-                false -> 0f
-            }
-            subtitles.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize)
-            subtitles.setBottomPaddingFraction(0.0f)
-        }
+    fun setupSubFormatting() {
+        loadLocalFonts()
+        (getMpv() ?: playerView.mpvView).applyRuntimePreferences(syncSubtitlePref = false)
     }
 
     fun applySubtitleStyles(textView: Xubtitle) {
@@ -629,16 +399,7 @@ class PlayerSubtitleManager(
         val secondaryColor = PrefManager.getVal<Int>(PrefName.SecondaryColor)
         val subStroke = PrefManager.getVal<Float>(PrefName.SubStroke)
         val fontSize = PrefManager.getVal<Int>(PrefName.FontSize).toFloat()
-        val font = when (PrefManager.getVal<Int>(PrefName.Font)) {
-            0 -> ResourcesCompat.getFont(activity, R.font.poppins_semi_bold)
-            1 -> ResourcesCompat.getFont(activity, R.font.poppins_bold)
-            2 -> ResourcesCompat.getFont(activity, R.font.poppins)
-            3 -> ResourcesCompat.getFont(activity, R.font.poppins_thin)
-            4 -> ResourcesCompat.getFont(activity, R.font.century_gothic_regular)
-            5 -> ResourcesCompat.getFont(activity, R.font.levenim_mt_bold)
-            6 -> ResourcesCompat.getFont(activity, R.font.blocky)
-            else -> ResourcesCompat.getFont(activity, R.font.poppins_semi_bold)
-        }
+        val font = resolveSubtitleFont()
 
         textView.setBackgroundColor(subBackground)
         textView.setTextColor(primaryColor)
@@ -660,53 +421,7 @@ class PlayerSubtitleManager(
         val textElevation = PrefManager.getVal<Float>(PrefName.SubBottomMargin) / 50 * activity.resources.displayMetrics.heightPixels
         val positionOffset = 10f
         textView.translationY = -textElevation + positionOffset
-    }
-
-    fun handleCues(cueGroup: CueGroup, subtitle: Subtitle?) {
-        val player = getPlayer() ?: return
-        val exoSubtitleView = playerView.subtitleView
-        val libassActive = assHandler?.hasTracks() == true
-        if (libassActive) {
-            exoSubtitleView?.visibility = View.GONE
-            customSubtitleView.visibility = View.GONE
-            customSubtitleView.text = ""
-            return
-        }
-
-        if (PrefManager.getVal<Boolean>(PrefName.TextviewSubtitles)) {
-            exoSubtitleView?.visibility = View.GONE
-            customSubtitleView.visibility = View.VISIBLE
-            val newCues = cueGroup.cues.map { it.text?.toString() ?: "" }
-
-            if (newCues.isEmpty()) {
-                customSubtitleView.text = ""
-                activeSubtitles.clear()
-                lastSubtitle = null
-                lastPosition = 0
-                return
-            }
-
-            val currentPosition = player.currentPosition
-            if ((lastSubtitle?.length ?: 0) < 20 || (lastPosition != 0L && currentPosition - lastPosition > 1500)) {
-                activeSubtitles.clear()
-            }
-
-            for (newCue in newCues) {
-                if (newCue !in activeSubtitles) {
-                    if (activeSubtitles.size >= 2) {
-                        activeSubtitles.removeLast()
-                    }
-                    activeSubtitles.addFirst(newCue)
-                    lastSubtitle = newCue
-                    lastPosition = currentPosition
-                }
-            }
-            customSubtitleView.text = activeSubtitles.joinToString("\n")
-        } else {
-            customSubtitleView.text = ""
-            customSubtitleView.visibility = View.GONE
-            exoSubtitleView?.visibility = View.VISIBLE
-        }
+        customSubtitleView.visibility = View.GONE
     }
 
     fun clearOnlineSubtitle(mediaId: Int? = null, clearPersistedForEp: String? = null) {
@@ -714,8 +429,7 @@ class PlayerSubtitleManager(
         currentActiveSubRawContent = null
         activeSubtitleDisplayName = null
         activeSubtitleId = null
-        pendingTrackId = null
-        pendingSubtitleLabel = null
+        clearPendingSelection()
         serverSubJob?.cancel()
         if (mediaId != null) {
             val savedLang: String? = PrefManager.getNullableCustomVal("subLang_$mediaId", null, String::class.java)
@@ -737,17 +451,34 @@ class PlayerSubtitleManager(
         }
     }
 
+    private fun clearPendingSelection() {
+        pendingTrackId = null
+        pendingSubtitleLabel = null
+        pendingSubtitleUrl = null
+        initialSubtitleLabel = null
+    }
+
+    /**
+     * "Subtitles Off" from the menu. Drops every queued automatic selection first: turning the track off
+     * makes mpv refresh its track list, and a leftover pending label/URL would otherwise re-select a subtitle.
+     */
+    fun disableSubtitles() {
+        serverSubJob?.cancel()
+        clearPendingSelection()
+        selectSubtitleTrack(-1)
+    }
+
     fun restoreSavedOnlineSubtitle(mediaId: Int, episodeNumber: String): Boolean {
         val saved = EpisodeSubtitleStore.getSavedSubtitle(mediaId, episodeNumber) ?: return false
         val savedFilePath = saved.filePath
         if (savedFilePath != null) {
-            val file = java.io.File(savedFilePath)
+            val file = File(savedFilePath)
             if (file.exists() && file.length() > 0) {
                 val mimeType = when {
-                    file.name.endsWith(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
-                    file.name.endsWith(".ass", ignoreCase = true) || file.name.endsWith(".ssa", ignoreCase = true) -> MimeTypes.TEXT_SSA
-                    file.name.endsWith(".ttml", ignoreCase = true) -> MimeTypes.APPLICATION_TTML
-                    else -> MimeTypes.APPLICATION_SUBRIP
+                    file.name.endsWith(".vtt", ignoreCase = true) -> MIME_VTT
+                    file.name.endsWith(".ass", ignoreCase = true) || file.name.endsWith(".ssa", ignoreCase = true) -> MIME_ASS
+                    file.name.endsWith(".ttml", ignoreCase = true) -> MIME_TTML
+                    else -> MIME_SRT
                 }
                 applySubtitleFromFile(file, saved.language, mimeType, saved.displayName, saved.id, saved.provider)
                 return true
@@ -766,12 +497,45 @@ class PlayerSubtitleManager(
         model.clearLocalSubtitles(episodeId)
         try {
             activity.cacheDir.listFiles()?.forEach { file ->
-                if (file.name.startsWith("online_subtitle_") || file.name.startsWith("local_sub_") || file.name.startsWith("shifted_") || file.name.startsWith("server_sub_")) {
+                if (
+                    file.name.startsWith("online_subtitle_") ||
+                    file.name.startsWith("local_sub_") ||
+                    file.name.startsWith("shifted_") ||
+                    file.name.startsWith("server_sub_")
+                ) {
                     file.delete()
                 }
             }
         } catch (e: Exception) {
             Log.e("PlayerSubtitleManager", "clearTransientSubtitleCache error: ${e.message}")
+        }
+    }
+
+    private fun detectSubtitleFormat(content: String, filename: String? = null): String {
+        return when {
+            filename?.endsWith(".vtt", ignoreCase = true) == true || content.trimStart().startsWith("WEBVTT") -> "VTT"
+            filename?.endsWith(".ass", ignoreCase = true) == true || filename?.endsWith(".ssa", ignoreCase = true) == true ||
+                content.contains("[Script Info]") || content.contains("[Events]") -> "ASS"
+            filename?.endsWith(".ttml", ignoreCase = true) == true || content.contains("<tt ") || content.contains("<tt>") -> "TTML"
+            else -> "SRT"
+        }
+    }
+
+    private fun formatToMime(format: String): String {
+        return when (format) {
+            "VTT" -> MIME_VTT
+            "ASS" -> MIME_ASS
+            "TTML" -> MIME_TTML
+            else -> MIME_SRT
+        }
+    }
+
+    private fun formatToExtension(format: String): String {
+        return when (format) {
+            "VTT" -> "vtt"
+            "ASS" -> "ass"
+            "TTML" -> "ttml"
+            else -> "srt"
         }
     }
 
@@ -788,7 +552,7 @@ class PlayerSubtitleManager(
                         return@launch
                     }
 
-                    val subtitleContent = response.body?.string()
+                    val subtitleContent = response.body.string()
                     if (subtitleContent.isNullOrEmpty()) {
                         withContext(Dispatchers.Main) {
                             snackString("Subtitle file is empty", activity)
@@ -796,35 +560,12 @@ class PlayerSubtitleManager(
                         return@launch
                     }
 
-                    val detectedFormat = when {
-                        subtitleContent.trimStart().startsWith("WEBVTT") -> "VTT"
-                        subtitleContent.contains("[Script Info]") || subtitleContent.contains("\\[Events\\]") -> "ASS"
-                        subtitleContent.contains("<tt ") || subtitleContent.contains("<tt>") -> "TTML"
-                        else -> "SRT"
-                    }
-
-                    val cleanedContent = if (detectedFormat == "ASS") {
-                        stripAssPositioning(subtitleContent)
-                    } else {
-                        subtitleContent
-                    }
-
-                    val mimeType = when (detectedFormat) {
-                        "VTT" -> MimeTypes.TEXT_VTT
-                        "ASS" -> MimeTypes.TEXT_SSA
-                        "TTML" -> MimeTypes.APPLICATION_TTML
-                        else -> MimeTypes.APPLICATION_SUBRIP
-                    }
-
-                    val extension = when (detectedFormat) {
-                        "VTT" -> "vtt"
-                        "ASS" -> "ass"
-                        "TTML" -> "ttml"
-                        else -> "srt"
-                    }
+                    val detectedFormat = detectSubtitleFormat(subtitleContent)
+                    val mimeType = formatToMime(detectedFormat)
+                    val extension = formatToExtension(detectedFormat)
 
                     val subtitleFile = File(activity.cacheDir, "online_subtitle_${id.hashCode()}.$extension")
-                    subtitleFile.writeText(cleanedContent)
+                    subtitleFile.writeText(subtitleContent)
 
                     withContext(Dispatchers.Main) {
                         applySubtitleFromFile(subtitleFile, lang, mimeType, displayName, id, provider)
@@ -842,6 +583,46 @@ class PlayerSubtitleManager(
         applyOnlineSubtitleUrl(subtitle.url, subtitle.id.ifBlank { subtitle.url }, subtitle.lang, displayName, provider)
     }
 
+    fun applyOtherServerSubtitle(subtitle: Subtitle, serverName: String, uniqueKey: String) {
+        activity.lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val client = Injekt.get<NetworkHelper>().client
+                val reqBuilder = Request.Builder().url(subtitle.file.url)
+                subtitle.file.headers.forEach { (k, v) ->
+                    reqBuilder.addHeader(k, v)
+                }
+                client.newCall(reqBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        withContext(Dispatchers.Main) {
+                            snackString("Failed to download subtitle from $serverName: HTTP ${response.code}", activity)
+                        }
+                        return@launch
+                    }
+                    val subtitleContent = response.body.string()
+                    if (subtitleContent.isNullOrEmpty()) {
+                        withContext(Dispatchers.Main) {
+                            snackString("Subtitle file is empty", activity)
+                        }
+                        return@launch
+                    }
+                    val detectedFormat = detectSubtitleFormat(subtitleContent)
+                    val mimeType = formatToMime(detectedFormat)
+                    val extension = formatToExtension(detectedFormat)
+                    val subtitleFile = File(activity.cacheDir, "server_sub_${uniqueKey.hashCode()}.$extension")
+                    subtitleFile.writeText(subtitleContent)
+                    withContext(Dispatchers.Main) {
+                        val displayName = "${subtitle.language} [$serverName]"
+                        applySubtitleFromFile(subtitleFile, subtitle.language, mimeType, displayName, uniqueKey, serverName)
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    snackString("Failed to load subtitle: ${e.message}", activity)
+                }
+            }
+        }
+    }
+
     fun applyWyzieSubtitle(subtitle: WyzieSub) {
         val display = subtitle.displayLabel.ifBlank { subtitle.language }
         applyOnlineSubtitleUrl(subtitle.url, subtitle.url, subtitle.language, display, "Wyzie")
@@ -852,27 +633,11 @@ class PlayerSubtitleManager(
             val result = SubSourceSubtitles.downloadSubtitleContent(sub.id)
             if (result != null) {
                 val (filename, content) = result
-                val detectedFormat = when {
-                    filename.endsWith(".vtt", ignoreCase = true) || content.trimStart().startsWith("WEBVTT") -> "VTT"
-                    filename.endsWith(".ass", ignoreCase = true) || filename.endsWith(".ssa", ignoreCase = true) || content.contains("[Script Info]") -> "ASS"
-                    filename.endsWith(".ttml", ignoreCase = true) || content.contains("<tt>") -> "TTML"
-                    else -> "SRT"
-                }
-                val cleaned = if (detectedFormat == "ASS") stripAssPositioning(content) else content
-                val mimeType = when (detectedFormat) {
-                    "VTT" -> MimeTypes.TEXT_VTT
-                    "ASS" -> MimeTypes.TEXT_SSA
-                    "TTML" -> MimeTypes.APPLICATION_TTML
-                    else -> MimeTypes.APPLICATION_SUBRIP
-                }
-                val ext = when (detectedFormat) {
-                    "VTT" -> "vtt"
-                    "ASS" -> "ass"
-                    "TTML" -> "ttml"
-                    else -> "srt"
-                }
+                val detectedFormat = detectSubtitleFormat(content, filename)
+                val mimeType = formatToMime(detectedFormat)
+                val ext = formatToExtension(detectedFormat)
                 val cacheFile = File(activity.cacheDir, "online_subtitle_${sub.id.hashCode()}.$ext")
-                cacheFile.writeText(cleaned)
+                cacheFile.writeText(content)
                 val display = sub.releaseName.ifBlank { sub.lang }
                 withContext(Dispatchers.Main) {
                     applySubtitleFromFile(cacheFile, sub.lang, mimeType, display, sub.id, "SubSource")
@@ -907,13 +672,13 @@ class PlayerSubtitleManager(
         id: String = file.name,
         provider: String = "Online"
     ) {
-        val player = getPlayer() ?: return
+        val mpv = getMpv() ?: return
         currentActiveSubFile = file
         currentActiveSubRawContent = runCatching { file.readText() }.getOrNull()
         currentActiveSubFormat = when (mimeType) {
-            MimeTypes.TEXT_VTT -> "VTT"
-            MimeTypes.TEXT_SSA -> "ASS"
-            MimeTypes.APPLICATION_TTML -> "TTML"
+            MIME_VTT -> "VTT"
+            MIME_ASS -> "ASS"
+            MIME_TTML -> "TTML"
             else -> "SRT"
         }
         currentActiveSubLang = lang
@@ -922,37 +687,15 @@ class PlayerSubtitleManager(
         activeSubtitleId = id
 
         val label = "Online: $displayName"
-        val subUri = Uri.fromFile(file)
-        val subConfig = MediaItem.SubtitleConfiguration.Builder(subUri)
-            .setMimeType(mimeType)
-            .setLanguage(lang.ifBlank { "und" })
-            .setLabel(label)
-            .setId(file.name)
-            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
-            .build()
-
-        val currentMediaItem = player.currentMediaItem ?: return
-        val existingSubtitles = currentMediaItem.localConfiguration?.subtitleConfigurations?.toMutableList() ?: mutableListOf()
-        val alreadyExists = existingSubtitles.any { it.id == file.name }
-        if (alreadyExists) {
-            pendingTrackId = file.name
-            pendingSubtitleLabel = label
-            selectSubtitleTrack(file.name, label)
-            return
-        }
-
-        existingSubtitles.add(subConfig)
         pendingTrackId = file.name
         pendingSubtitleLabel = label
-        val currentPos = player.currentPosition
 
-        val exoActivity = activity as? ExoplayerView
-        if (exoActivity != null) {
-            val epNum = runCatching { exoActivity.episode.number }.getOrNull()
+        (activity as? MpvPlayerActivity)?.let { mpvActivity ->
+            val epNum = runCatching { mpvActivity.episode.number }.getOrNull()
             if (epNum != null) {
                 EpisodeSubtitleStore.saveSubtitle(
-                    context = exoActivity,
-                    mediaId = ExoplayerView.media.id,
+                    context = mpvActivity,
+                    mediaId = MpvPlayerActivity.media.id,
                     episodeNumber = epNum,
                     sub = EpisodeSubtitleStore.SavedEpisodeSubtitle(
                         id = id,
@@ -963,294 +706,213 @@ class PlayerSubtitleManager(
                     sourceFile = file
                 )
             }
-            exoActivity.playerManager.applyUpdatedSubtitles(existingSubtitles, currentPos)
-        } else {
-            val newMediaItem = currentMediaItem.buildUpon()
-                .setSubtitleConfigurations(existingSubtitles)
-                .build()
-            player.setMediaItem(newMediaItem, currentPos)
-            player.prepare()
-            player.play()
+        }
+
+        mpv.addAndSelectExternalSubtitle(
+            url = file.absolutePath,
+            label = label,
+            language = lang.ifBlank { "und" }
+        )
+        setupSubFormatting()
+        snackString("Subtitle loaded: $displayName", activity)
+    }
+
+    private fun resolveLocalSubtitleMimeType(uri: Uri): String {
+        val contentResolver = activity.applicationContext.contentResolver
+        val rawMime = contentResolver.getType(uri)
+        if (rawMime != null && rawMime != "application/octet-stream") return rawMime
+        val uriStr = uri.toString().lowercase(Locale.ROOT)
+        return when {
+            uriStr.contains(".vtt") || uriStr.contains("format=vtt") -> MIME_VTT
+            uriStr.contains(".ssa") || uriStr.contains(".ass") || uriStr.contains("format=ass") -> MIME_ASS
+            uriStr.contains(".ttml") || uriStr.contains(".xml") -> MIME_TTML
+            else -> MIME_SRT
         }
     }
 
+    private fun readSubtitleBytesFromUri(uri: Uri): ByteArray? {
+        val contentResolver = activity.applicationContext.contentResolver
+        return try {
+            if (uri.scheme == "file") {
+                File(uri.path ?: "").readBytes()
+            } else {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveLocalSubtitlePreference(media: Media?, fileName: String, uri: Uri) {
+        if (media == null) return
+        val mediaId = media.id
+        val episodeId = media.anime?.selectedEpisode ?: "1"
+        val newLocalSub = Subtitle(
+            language = "[Local] $fileName",
+            url = uri.toString()
+        )
+        model.saveLocalSubtitle("$mediaId-$episodeId", newLocalSub)
+        PrefManager.setCustomVal("subLang_$mediaId", newLocalSub.language)
+    }
+
+    private fun createLocalSubtitleCacheFile(
+        uri: Uri,
+        finalMimeType: String,
+        subtitleBytes: ByteArray
+    ): Triple<File, String, String> {
+        val ext = when (finalMimeType) {
+            MIME_VTT -> "vtt"
+            MIME_ASS -> "ass"
+            MIME_TTML -> "ttml"
+            else -> "srt"
+        }
+        val cacheFile = File(activity.cacheDir, "local_sub_${uri.toString().hashCode()}.$ext")
+        val subtitleText = subtitleBytes.toString(Charsets.UTF_8)
+        cacheFile.writeText(subtitleText)
+        return Triple(cacheFile, subtitleText, ext)
+    }
+
     fun applyLocalSubtitle(uri: Uri, media: Media?) {
-        val player = getPlayer() ?: return
+        val mpv = getMpv() ?: return
         try {
-            val contentResolver = activity.applicationContext.contentResolver
-            val rawMime = contentResolver.getType(uri)
-            val uriStr = uri.toString().lowercase(Locale.ROOT)
-            val finalMimeType = when {
-                rawMime == "application/octet-stream" || rawMime == null -> when {
-                    uriStr.contains(".vtt") || uriStr.contains("format=vtt") -> MimeTypes.TEXT_VTT
-                    uriStr.contains(".ssa") || uriStr.contains(".ass") || uriStr.contains("format=ass") -> MimeTypes.TEXT_SSA
-                    uriStr.contains(".ttml") || uriStr.contains(".xml") -> MimeTypes.APPLICATION_TTML
-                    else -> MimeTypes.APPLICATION_SUBRIP
-                }
-                else -> rawMime
-            }
-
-            val subtitleBytes = try {
-                if (uri.scheme == "file") {
-                    File(uri.path ?: "").readBytes()
-                } else {
-                    contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                }
-            } catch (e: Exception) {
-                null
-            }
-
+            val finalMimeType = resolveLocalSubtitleMimeType(uri)
+            val subtitleBytes = readSubtitleBytesFromUri(uri)
             if (subtitleBytes == null) {
                 snackString("Failed to read subtitle file", activity)
                 return
             }
 
-            val ext = when (finalMimeType) {
-                MimeTypes.TEXT_VTT -> "vtt"
-                MimeTypes.TEXT_SSA -> "ass"
-                MimeTypes.APPLICATION_TTML -> "ttml"
-                else -> "srt"
-            }
-            val cacheFile = File(activity.cacheDir, "local_sub_${uri.toString().hashCode()}.$ext")
-            if (finalMimeType == MimeTypes.TEXT_SSA) {
-                cacheFile.writeText(stripAssPositioning(subtitleBytes.toString(Charsets.UTF_8)))
-            } else {
-                cacheFile.writeBytes(subtitleBytes)
-            }
-
-            val finalSubUri = Uri.fromFile(cacheFile)
+            val (cacheFile, rawText, ext) = createLocalSubtitleCacheFile(uri, finalMimeType, subtitleBytes)
             val stableId = "local_sub_${uri.toString().hashCode()}"
             val fileName = uri.lastPathSegment ?: "Custom"
             val label = "Local: $fileName"
 
             currentActiveSubFile = cacheFile
-            currentActiveSubRawContent = if (finalMimeType == MimeTypes.TEXT_SSA) stripAssPositioning(subtitleBytes.toString(Charsets.UTF_8)) else subtitleBytes.toString(Charsets.UTF_8)
+            currentActiveSubRawContent = rawText
             currentActiveSubFormat = ext.uppercase(Locale.ROOT)
             currentActiveSubLang = "und"
             currentActiveSubMimeType = finalMimeType
             activeSubtitleDisplayName = "[Local] $fileName"
             activeSubtitleId = stableId
 
-            val currentMediaItem = player.currentMediaItem ?: return
-            val existingSubtitles = currentMediaItem.localConfiguration?.subtitleConfigurations?.toMutableList() ?: mutableListOf()
-            val alreadyAdded = existingSubtitles.any { it.id == stableId }
-            if (alreadyAdded) {
-                pendingTrackId = stableId
-                pendingSubtitleLabel = label
-                selectSubtitleTrack(stableId, label)
-                return
-            }
-
-            val subConfig = MediaItem.SubtitleConfiguration.Builder(finalSubUri)
-                .setMimeType(finalMimeType)
-                .setLanguage("und")
-                .setLabel(label)
-                .setId(stableId)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_FORCED)
-                .build()
-
-            existingSubtitles.add(subConfig)
-
-            if (media != null) {
-                val mediaId = media.id
-                val episodeId = media.anime?.selectedEpisode ?: "1"
-                val newLocalSub = Subtitle(
-                    language = "[Local] $fileName",
-                    url = uri.toString()
-                )
-                model.saveLocalSubtitle("$mediaId-$episodeId", newLocalSub)
-                PrefManager.setCustomVal("subLang_$mediaId", newLocalSub.language)
-            }
+            saveLocalSubtitlePreference(media, fileName, uri)
 
             pendingTrackId = stableId
             pendingSubtitleLabel = label
-            val currentPos = player.currentPosition
 
-            val exoActivity = activity as? ExoplayerView
-            if (exoActivity != null) {
-                exoActivity.playerManager.applyUpdatedSubtitles(existingSubtitles, currentPos)
-            } else {
-                val newMediaItem = currentMediaItem.buildUpon()
-                    .setSubtitleConfigurations(existingSubtitles)
-                    .build()
-                player.setMediaItem(newMediaItem, currentPos)
-                player.prepare()
-                player.play()
-            }
+            mpv.addAndSelectExternalSubtitle(
+                url = cacheFile.absolutePath,
+                label = label,
+                language = "und"
+            )
+            setupSubFormatting()
+            snackString("Subtitle loaded: $fileName", activity)
         } catch (e: Exception) {
             snackString("Failed to load subtitle: ${e.message}", activity)
         }
     }
 
-    private val periodPrefix = Regex("^\\d+:")
-    private fun Format.baseId() = id.orEmpty().replace(periodPrefix, "")
+    fun selectSubtitleTrack(trackId: Int) {
+        val mpv = getMpv() ?: return
+        mpv.selectSubtitleTrack(trackId)
+        val isDisabled = trackId == -1
+        autoSelectSuppressed = isDisabled
+        mpv.setSubVisibility(!isDisabled)
+        if (!isDisabled) {
+            setupSubFormatting()
+        }
+    }
 
-    private fun Tracks.textTracks() = groups
-        .filter { it.type == TRACK_TYPE_TEXT }
-        .flatMap { g -> (0 until g.length).map { g to it } }
+    fun selectSubtitleByLabel(label: String?, subtitleUrl: String? = null): Boolean {
+        val mpv = getMpv() ?: return false
+        val tracks = mpv.subtitleTracks.value
+        val match = findMatchingTrack(tracks, label, subtitleUrl) ?: return false
+        selectSubtitleTrack(match.id)
+        val displayLabel = match.rawTitle ?: match.name
+        snackString("Subtitle loaded: $displayLabel", activity)
+        return true
+    }
 
-    private fun findTextTrack(id: String?, label: String?): Pair<Tracks.Group, Int>? {
-        val tracks = getPlayer()?.currentTracks?.textTracks() ?: return null
-        return id?.let { want -> tracks.firstOrNull { (g, i) -> g.getTrackFormat(i).baseId() == want } }
-            ?: label?.let { l ->
-                tracks.firstOrNull { (g, i) ->
-                    val f = g.getTrackFormat(i)
-                    f.label.equals(l, ignoreCase = true) || f.language.equals(l, ignoreCase = true)
-                }
+    private fun trackBaseName(track: SubtitleTrack): String {
+        return track.rawTitle ?: track.name.substringBefore(" · ").trim()
+    }
+
+    private fun isForcedTrack(track: SubtitleTrack): Boolean {
+        return track.isForced || isForcedOrSignsLabel(trackBaseName(track))
+    }
+
+    private fun findMatchingTrack(
+        tracks: List<SubtitleTrack>,
+        label: String?,
+        url: String? = null,
+        allowForcedFallback: Boolean = true
+    ): SubtitleTrack? {
+        if (!url.isNullOrBlank()) {
+            tracks.firstOrNull { it.externalFilename == url }?.let { return it }
+        }
+        if (label.isNullOrBlank()) return null
+
+        val wantForced = isForcedOrSignsLabel(label)
+        val exactTitleMatches = tracks.filter {
+            trackBaseName(it).equals(label, ignoreCase = true) || it.name.equals(label, ignoreCase = true)
+        }
+        if (exactTitleMatches.isNotEmpty()) {
+            return if (wantForced) {
+                exactTitleMatches.firstOrNull()
+            } else {
+                exactTitleMatches.firstOrNull { !isForcedTrack(it) } ?: exactTitleMatches.firstOrNull()
             }
-    }
+        }
 
-    fun selectSubtitleTrack(targetTrackId: String?, targetLabel: String?) {
-        val player = getPlayer() ?: return
-        try {
-            val (group, trackIndex) = findTextTrack(targetTrackId, targetLabel) ?: return
-            onSetTrackGroupOverride(group, TRACK_TYPE_TEXT, trackIndex)
-            val trackFormat = group.getTrackFormat(trackIndex)
-            val trackLabel = trackFormat.label ?: trackFormat.language ?: ""
-            snackString("Subtitle loaded: $trackLabel", activity)
-        } catch (e: Exception) {
-            Logger.log("Failed to select subtitle track: ${e.message}")
+        val candidates = if (wantForced) tracks else tracks.filterNot { isForcedTrack(it) }
+        val nonForcedMatch = candidates.firstOrNull { track ->
+            track.language.equals(label, ignoreCase = true) ||
+                isTargetSubtitleMatch(trackBaseName(track), label) ||
+                (!track.language.isNullOrBlank() && isTargetSubtitleMatch(track.language, label))
+        }
+        if (nonForcedMatch != null) return nonForcedMatch
+        if (!allowForcedFallback) return null
+
+        return tracks.firstOrNull { track ->
+            track.language.equals(label, ignoreCase = true) ||
+                isTargetSubtitleMatch(trackBaseName(track), label) ||
+                (!track.language.isNullOrBlank() && isTargetSubtitleMatch(track.language, label))
         }
     }
 
-    fun onSetTrackGroupOverride(
-        trackGroup: Tracks.Group,
-        type: @C.TrackType Int,
-        index: Int = 0
-    ) {
-        val player = getPlayer() ?: return
-        val format = trackGroup.getTrackFormat(index)
-        val isDisabled = format.language == "none"
-        player.trackSelectionParameters = player.trackSelectionParameters
-            .buildUpon()
-            .setTrackTypeDisabled(TRACK_TYPE_TEXT, isDisabled)
-            .setOverrideForType(TrackSelectionOverride(trackGroup.mediaTrackGroup, index))
-            .build()
-
-        if (type == TRACK_TYPE_TEXT) {
-            setupSubFormatting(playerView)
-            applySubtitleStyles(customSubtitleView)
-            playerView.subtitleView?.visibility = if (isDisabled) View.GONE else View.VISIBLE
-        }
-        playerView.subtitleView?.alpha = when (isDisabled) {
-            false -> PrefManager.getVal(PrefName.SubAlpha)
-            true -> 0f
-        }
-    }
-
-    fun checkTracksForPendingSubtitles(tracks: Tracks) {
-        // Tracks change whenever a new text track shows up (a DASH manifest can
-        // carry its own), and re-selecting one here would silently re-enable the
-        // text renderer that the user turned off.
-        val disabled = getPlayer()?.trackSelectionParameters
-            ?.disabledTrackTypes?.contains(TRACK_TYPE_TEXT) == true
-        if (disabled) return
-
-        val targetTrackId = pendingTrackId
+    fun checkTracksForPendingSubtitles(tracks: List<SubtitleTrack>) {
         val userLabel = pendingSubtitleLabel
+        val userUrl = pendingSubtitleUrl
+        if (userLabel == null && userUrl == null && (autoSelectSuppressed || !PrefManager.getVal<Boolean>(PrefName.Subtitles))) {
+            return
+        }
         val pendingLabel = userLabel ?: initialSubtitleLabel
-
-        if (targetTrackId == null && pendingLabel == null) return
-
-        val textTracks = tracks.textTracks()
-        // ID match first, so period 0 embedded tracks never shadow external tracks
-        val match = targetTrackId?.let { want ->
-            textTracks.firstOrNull { (g, i) -> g.getTrackFormat(i).baseId() == want }
-        } ?: pendingLabel?.let { l ->
-            textTracks.firstOrNull { (g, i) ->
-                val f = g.getTrackFormat(i)
-                f.label.equals(l, ignoreCase = true) || f.language.equals(l, ignoreCase = true) ||
-                    (l.equals("English", ignoreCase = true) && (f.language.equals("en", true) || f.language.equals("eng", true) || f.label?.contains("English", true) == true))
-            }
+        val pendingUrl = userUrl
+        if ((pendingLabel.isNullOrBlank() || pendingLabel.equals("None", ignoreCase = true)) && pendingUrl.isNullOrBlank()) {
+            return
         }
 
-        if (match != null) {
-            val (group, trackIndex) = match
-            loadLocalFonts()
-            pendingTrackId = null
-            pendingSubtitleLabel = null
-            initialSubtitleLabel = null
-            onSetTrackGroupOverride(group, TRACK_TYPE_TEXT, trackIndex)
-            val trackFormat = group.getTrackFormat(trackIndex)
-            val trackLabel = trackFormat.label ?: trackFormat.language ?: ""
-            if (userLabel != null) {
-                if (targetTrackId?.startsWith("shifted_sub_") == true) {
-                    val effectiveDelay = subtitleDelayMs - audioDelayMs
-                    snackString("Sync applied: ${effectiveDelay}ms", activity)
-                } else {
-                    snackString("Subtitle loaded: $trackLabel", activity)
-                }
-            }
+        val match = findMatchingTrack(
+            tracks = tracks,
+            label = pendingLabel,
+            url = pendingUrl,
+            allowForcedFallback = pendingUrl.isNullOrBlank()
+        ) ?: return
+        loadLocalFonts()
+        pendingTrackId = null
+        pendingSubtitleLabel = null
+        pendingSubtitleUrl = null
+        initialSubtitleLabel = null
+        selectSubtitleTrack(match.id)
+        if (userLabel != null) {
+            val displayLabel = match.rawTitle ?: match.name
+            snackString("Subtitle loaded: $displayLabel", activity)
         }
-    }
-
-    private fun stripAssPositioning(assContent: String): String {
-        val lines = assContent.lines().toMutableList()
-        var inEvents = false
-        var inStyles = false
-        val styleFormatMap = mutableMapOf<String, Int>()
-
-        for (i in lines.indices) {
-            val line = lines[i]
-            val trimmedLine = line.trim()
-            if (trimmedLine.equals("[Events]", ignoreCase = true)) {
-                inEvents = true
-                inStyles = false
-                continue
-            } else if (trimmedLine.equals("[V4+ Styles]", ignoreCase = true) ||
-                trimmedLine.equals("[V4 Styles]", ignoreCase = true)
-            ) {
-                inStyles = true
-                inEvents = false
-                continue
-            } else if (trimmedLine.startsWith("[") && trimmedLine.endsWith("]")) {
-                inEvents = false
-                inStyles = false
-                continue
-            }
-
-            if (inStyles) {
-                if (trimmedLine.startsWith("Format:", ignoreCase = true)) {
-                    val parts = trimmedLine.substringAfter(":").split(",")
-                    styleFormatMap.clear()
-                    parts.forEachIndexed { index, name ->
-                        styleFormatMap[name.trim().lowercase(java.util.Locale.ROOT)] = index
-                    }
-                } else if (trimmedLine.startsWith("Style:", ignoreCase = true) && styleFormatMap.isNotEmpty()) {
-                    val styleContent = trimmedLine.substringAfter("Style:")
-                    val parts = styleContent.split(",").toMutableList()
-                    val alignIdx = styleFormatMap["alignment"]
-                    if (alignIdx != null && alignIdx < parts.size) {
-                        parts[alignIdx] = "2"
-                    }
-                    val marginVIdx = styleFormatMap["marginv"]
-                    if (marginVIdx != null && marginVIdx < parts.size) {
-                        parts[marginVIdx] = "0"
-                    }
-                    lines[i] = "Style: ${parts.joinToString(",")}"
-                }
-            }
-
-            if (inEvents && (trimmedLine.startsWith("Dialogue:", ignoreCase = true) ||
-                        trimmedLine.startsWith("Comment:", ignoreCase = true))
-            ) {
-                var modifiedLine = line
-                modifiedLine = modifiedLine.replace(Regex("\\\\pos\\([^)]*\\)"), "")
-                modifiedLine = modifiedLine.replace(Regex("\\\\move\\([^)]*\\)"), "")
-                modifiedLine = modifiedLine.replace(Regex("\\\\an[1-9]"), "")
-                modifiedLine = modifiedLine.replace(Regex("\\\\a[1-9]+"), "")
-                modifiedLine = modifiedLine.replace(Regex("\\\\org\\([^)]*\\)"), "")
-                lines[i] = modifiedLine
-            }
-        }
-        return lines.joinToString("\n")
     }
 
     fun release() {
         serverSubJob?.cancel()
         serverSubJob = null
-        assHandler = null
-        assSubtitleView = null
         loadedFontNames.clear()
     }
 }

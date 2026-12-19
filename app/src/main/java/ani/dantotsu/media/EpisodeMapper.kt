@@ -85,7 +85,7 @@ object EpisodeMapper {
      * STEP 1: TMDB/TVDB API MAPPING
      */
     private suspend fun getApiMapping(media: Media, episodeNumber: Int): SeasonEpisode? {
-        val ids = IdMappers.getIds(media.id)
+        val ids = media.anilistId?.let { IdMappers.getIds(it) }
 
         // 1. Try TMDB Mappings
         var mappings = ids?.tmdbMappings
@@ -143,7 +143,7 @@ object EpisodeMapper {
         val apiMapping = getApiMapping(media, episodeNumber)
         if (apiMapping != null) return apiMapping
 
-        val imdbId = IdMappers.getImdbId(media.id) ?: return SeasonEpisode(1, episodeNumber)
+        val imdbId = media.anilistId?.let { IdMappers.getImdbId(it) } ?: media.idMAL?.let { IdMappers.getImdbIdFromMal(it) } ?: return SeasonEpisode(1, episodeNumber)
 
         // SPECIAL FIX FOR ONE PIECE:
         // ImdbApi.dev often fails for One Piece. We trust TVMaze (Hardcoded 1505) more.
@@ -261,7 +261,7 @@ object EpisodeMapper {
             // Logger.log("EpisodeMapper: S$season Current media ${current.id} has ${relations?.size ?: 0} relations")
 
             val prequel = relations?.find {
-                (it.relation != null && (it.relation == "PREQUEL" || it.relation!!.startsWith("PREQUEL\n"))) &&
+                it.relation != null && (it.relation == "PREQUEL" || it.relation!!.startsWith("PREQUEL\n")) &&
                         (it.format == "TV" || it.format == "TV_SHORT" || it.format == "ONA")
             }
 

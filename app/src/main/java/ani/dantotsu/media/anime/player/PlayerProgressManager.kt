@@ -4,14 +4,14 @@ import android.os.Handler
 import android.os.Looper
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
 import ani.dantotsu.R
 import ani.dantotsu.connections.anilist.Anilist
 import ani.dantotsu.connections.updateProgress
 import ani.dantotsu.media.Media
 import ani.dantotsu.media.MediaDetailsViewModel
 import ani.dantotsu.media.anime.Episode
+import ani.dantotsu.media.anime.mpv.MpvVideoView
+import ani.dantotsu.media.anime.mpv.PlaybackState
 import ani.dantotsu.notifications.subscription.SubscriptionHelper
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
@@ -20,21 +20,18 @@ import ani.dantotsu.util.customAlertDialog
 import ani.dantotsu.widgets.continue_widget.ContinueWidget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-@UnstableApi
 class PlayerProgressManager(
     private val activity: AppCompatActivity,
     private val model: MediaDetailsViewModel,
-    private val getPlayer: () -> Player?,
-    private val isPlayerInitialized: () -> Boolean
+    private val getPlayer: () -> MpvVideoView?,
+    private val isPlayerInitialized: () -> Boolean,
+    /** The server name and video playing now, to preload the same stream of the next episode. */
+    private val currentStream: () -> Pair<String?, ani.dantotsu.parsers.Video?> = { null to null },
 ) {
 
     private val handler = Handler(Looper.getMainLooper())
     private var preloading = false
-
-    /** Called on the main thread once the next episode's servers have been prefetched. */
-    var onNextEpisodePrefetched: ((Episode) -> Unit)? = null
     private var lastSubscriptionPromptEpisode: String? = null
     private var isTrackingProgress = false
     private var isProgressSavedForCurrentEpisode = false
@@ -85,12 +82,13 @@ class PlayerProgressManager(
     private fun checkAndPreloadProgress() {
         val player = getPlayer() ?: return
         val m = media ?: return
-        if (!isPlayerInitialized() || player.duration <= 0) return
+        val dur = player.duration.value
+        if (!isPlayerInitialized() || dur <= 0L) return
 
-        val duration = if (episodeLength > 0f) episodeLength else player.duration.toFloat()
+        val duration = if (episodeLength > 0f) episodeLength else dur.toFloat()
         if (duration <= 0f) return
 
-        val watchRatio = player.currentPosition.toFloat() / duration
+        val watchRatio = player.currentPosition.value.toFloat() / duration
         val watchPercentage = PrefManager.getVal<Float>(PrefName.WatchPercentage)
 
         if (watchRatio > watchPercentage) {
@@ -104,15 +102,16 @@ class PlayerProgressManager(
                     val nextKey = episodeArr.getOrNull(currentEpisodeIndex + i) ?: return@nextEpisode
                     val ep = episodes[nextKey] ?: return@nextEpisode
                     val selected = m.selected ?: return@nextEpisode
+                    val (server, video) = currentStream()
+                    val durationSec = duration / 1000.0
                     activity.lifecycleScope.launch(Dispatchers.IO) {
                         if (selected.server != null) {
                             model.loadEpisodeSingleVideo(ep, selected, false)
                         } else {
                             model.loadEpisodeVideos(ep, selected.sourceIndex, false)
                         }
-                        withContext(Dispatchers.Main) {
-                            if (!ep.extractors.isNullOrEmpty()) onNextEpisodePrefetched?.invoke(ep)
-                        }
+                        // the links are in, now the first minute of the video itself
+                        NextEpisodePreloader.preload(activity, ep, server, video, durationSec)
                     }
                 }
             }
@@ -123,30 +122,34 @@ class PlayerProgressManager(
         val player = getPlayer() ?: return
         val m = media ?: return
         val incognito = PrefManager.getVal<Boolean>(PrefName.Incognito)
-        val duration = if (episodeLength > 0f) episodeLength else player.duration.toFloat()
+        val duration = if (episodeLength > 0f) episodeLength else player.duration.value.toFloat()
 
         val episodeEnd = forceComplete ||
-                player.playbackState == Player.STATE_ENDED ||
-                (duration > 0f && player.currentPosition.toFloat() / duration > PrefManager.getVal<Float>(PrefName.WatchPercentage))
+                player.playbackState.value == PlaybackState.ENDED ||
+                (duration > 0f && player.currentPosition.value.toFloat() / duration > PrefManager.getVal<Float>(PrefName.WatchPercentage))
         val episode0 = currentEpisodeIndex == 0 && PrefManager.getVal<Boolean>(PrefName.ChapterZeroPlayer)
 
-        if (!incognito && (episodeEnd || episode0) && Anilist.userid != null) {
-            if (PrefManager.getCustomVal("${m.id}_save_progress", true) &&
-                (if (m.isAdult) PrefManager.getVal(PrefName.UpdateForHPlayer) else true)
-            ) {
-                val epKey = episodeArr.getOrNull(currentEpisodeIndex)
-                val epNum = epKey?.let { episodes[it]?.number }
-                    ?: epKey
-                    ?: m.anime?.selectedEpisode
-                    ?: "1"
-                if (episode0 && !episodeEnd) {
-                    updateProgress(m, "0")
-                } else {
-                    updateProgress(m, epNum)
-                }
-            }
+        if (shouldSaveProgress(m, episodeEnd, episode0, incognito)) {
+            val epNum = resolveEpisodeProgressNumber(m, episode0 && !episodeEnd)
+            updateProgress(m, epNum)
         }
         maybeHandleSubscriptionAfterEpisodeCompletion(episodeEnd, incognito)
+    }
+
+    private fun shouldSaveProgress(m: Media, episodeEnd: Boolean, episode0: Boolean, incognito: Boolean): Boolean {
+        if (incognito || (!episodeEnd && !episode0) || Anilist.userid == null) return false
+        val saveAllowed = PrefManager.getCustomVal("${m.id}_save_progress", true)
+        val adultAllowed = if (m.isAdult) PrefManager.getVal(PrefName.UpdateForHPlayer) else true
+        return saveAllowed && adultAllowed
+    }
+
+    private fun resolveEpisodeProgressNumber(m: Media, isZeroOnly: Boolean): String {
+        if (isZeroOnly) return "0"
+        val epKey = episodeArr.getOrNull(currentEpisodeIndex)
+        return epKey?.let { episodes[it]?.number }
+            ?: epKey
+            ?: m.anime?.selectedEpisode
+            ?: "1"
     }
 
     private fun maybeHandleSubscriptionAfterEpisodeCompletion(episodeEnd: Boolean, incognito: Boolean) {
@@ -196,7 +199,7 @@ class PlayerProgressManager(
         if (m.status == "FINISHED") return true
         if (m.userStatus == "COMPLETED") return true
         val totalEpisodes = m.anime?.totalEpisodes ?: return false
-        val currentEpisodeNumber = m.anime?.selectedEpisode?.toFloatOrNull() ?: return false
+        val currentEpisodeNumber = m.anime.selectedEpisode?.toFloatOrNull() ?: return false
         return currentEpisodeNumber >= totalEpisodes
     }
 

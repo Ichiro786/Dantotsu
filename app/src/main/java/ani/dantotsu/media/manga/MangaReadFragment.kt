@@ -1,5 +1,6 @@
 package ani.dantotsu.media.manga
 
+import eu.kanade.tachiyomi.source.legacyLang
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
@@ -30,7 +31,9 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import ani.dantotsu.R
-import ani.dantotsu.databinding.FragmentMediaSourceBinding
+import ani.dantotsu.media.MediaSourceScreen
+import ani.dantotsu.media.MediaSourceUi
+import ani.dantotsu.media.setupMediaScrollTop
 import ani.dantotsu.download.DownloadedType
 import ani.dantotsu.download.DownloadsManager
 import ani.dantotsu.download.DownloadsManager.Companion.compareName
@@ -60,6 +63,7 @@ import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefName
 import ani.dantotsu.snackString
 import ani.dantotsu.toPx
+import ani.dantotsu.media.setupMediaScrollTop
 import ani.dantotsu.util.StoragePermissions.Companion.accessAlertDialog
 import ani.dantotsu.util.StoragePermissions.Companion.hasDirAccess
 import ani.dantotsu.util.customAlertDialog
@@ -78,9 +82,9 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
-    private var _binding: FragmentMediaSourceBinding? = null
+    private var _binding: MediaSourceUi? = null
     private val binding get() = _binding!!
-    private val model: MediaDetailsViewModel by activityViewModels()
+    internal val model: MediaDetailsViewModel by activityViewModels()
 
     private lateinit var media: Media
 
@@ -106,8 +110,12 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View? {
-        _binding = FragmentMediaSourceBinding.inflate(inflater, container, false)
-        return _binding?.root
+        val ui = MediaSourceUi(requireContext())
+        _binding = ui
+        return androidx.compose.ui.platform.ComposeView(requireContext()).apply {
+            setViewCompositionStrategy(androidx.compose.ui.platform.ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent { ani.dantotsu.ui.theme.DantotsuTheme { MediaSourceScreen(ui) } }
+        }
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -122,14 +130,26 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
                 media.selected?.sourceIndex?.let { loadChapters(it, true) }
             }
         }
-        val intentFilter = IntentFilter().apply {
-            addAction(ACTION_DOWNLOAD_STARTED)
-            addAction(ACTION_DOWNLOAD_FINISHED)
-            addAction(ACTION_DOWNLOAD_FAILED)
-            addAction(ACTION_DOWNLOAD_PROGRESS)
-        }
+        setupDownloadReceiver()
+        setupBaselinePadding()
+        val gridLayoutManager = setupRecyclerLayout()
+        setupSwipeRefresh()
+        setupScrollTop(gridLayoutManager)
+        setupMediaObserver()
 
+        model.getMangaChapters().observe(viewLifecycleOwner) {
+            updateChapters()
+        }
+    }
+
+    private fun setupDownloadReceiver() {
         if (!isReceiverRegistered) {
+            val intentFilter = IntentFilter().apply {
+                addAction(ACTION_DOWNLOAD_STARTED)
+                addAction(ACTION_DOWNLOAD_FINISHED)
+                addAction(ACTION_DOWNLOAD_FAILED)
+                addAction(ACTION_DOWNLOAD_PROGRESS)
+            }
             ContextCompat.registerReceiver(
                 requireContext(),
                 downloadStatusReceiver,
@@ -138,31 +158,32 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
             )
             isReceiverRegistered = true
         }
+    }
 
-        val mediaDetailsActivity = activity as? MediaDetailsActivity
-        if (mediaDetailsActivity?.bindingReady == true) {
-            val actBinding = mediaDetailsActivity.binding
-            val baselineAnchor = actBinding.mediaBottomBarContainer ?: actBinding.commentMessageContainer
-            baselineAnchor?.let {
-                val includeSystemPaddings = it != actBinding.mediaBottomBarContainer
-                binding.mediaSourceRecycler.setBaseline(it, includeSystemNavBar = includeSystemPaddings)
-                binding.mediaSourceRecycler.clipToPadding = false
-            }
+    private fun setupBaselinePadding() {
+        val mediaDetailsActivity = activity as? MediaDetailsActivity ?: return
+        if (!mediaDetailsActivity.bindingReady) return
+        val actBinding = mediaDetailsActivity.binding
+        val baselineAnchor = actBinding.mediaBottomBarContainer ?: actBinding.commentMessageContainer
+        baselineAnchor.let {
+            val includeSystemPaddings = it != actBinding.mediaBottomBarContainer
+            binding.mediaSourceRecycler.setBaseline(it, includeSystemNavBar = includeSystemPaddings)
+            binding.mediaSourceRecycler.clipToPadding = false
         }
-        screenWidth = resources.displayMetrics.widthPixels.dp
+    }
 
+    private fun setupRecyclerLayout(): GridLayoutManager {
+        screenWidth = resources.displayMetrics.widthPixels.dp
         var maxGridSize = (screenWidth / 100f).roundToInt()
         maxGridSize = max(4, maxGridSize - (maxGridSize % 2))
 
         val gridLayoutManager = GridLayoutManager(requireContext(), maxGridSize)
-
         gridLayoutManager.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
             override fun getSpanSize(position: Int): Int {
-                val style = chapterAdapter.getItemViewType(position)
-
+                val itemStyle = chapterAdapter.getItemViewType(position)
                 return when (position) {
                     0 -> maxGridSize
-                    else -> when (style) {
+                    else -> when (itemStyle) {
                         0 -> maxGridSize
                         1 -> 1
                         else -> maxGridSize
@@ -170,9 +191,16 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
                 }
             }
         }
-
         binding.mediaSourceRecycler.layoutManager = gridLayoutManager
+        return gridLayoutManager
+    }
 
+    /** Reloads the list as a pull to refresh would, with its spinner. */
+    internal fun refreshList() {
+        _binding?.refresh()
+    }
+
+    private fun setupSwipeRefresh() {
         binding.mediaSourceSwipeRefresh.apply {
             val primaryColor = PrefManager.getVal<Int>(PrefName.PrimaryColor)
             setColorSchemeColors(primaryColor)
@@ -195,94 +223,86 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
                 }
             }
         }
+    }
 
-        binding.ScrollTop.setOnClickListener {
-            binding.mediaSourceRecycler.scrollToPosition(10)
-            binding.mediaSourceRecycler.smoothScrollToPosition(0)
-        }
-        binding.mediaSourceRecycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-                super.onScrolled(recyclerView, dx, dy)
+    private fun setupScrollTop(gridLayoutManager: GridLayoutManager) {
+        setupMediaScrollTop(
+            binding,
+            gridLayoutManager,
+            navBarHeight,
+            model.scrolledToTop,
+            viewLifecycleOwner
+        )
+    }
 
-                val position = gridLayoutManager.findFirstVisibleItemPosition()
-                if (position > 2) {
-                    binding.ScrollTop.translationY = -(navBarHeight + 12.toPx).toFloat()
-                    binding.ScrollTop.visibility = View.VISIBLE
-                } else {
-                    binding.ScrollTop.visibility = View.GONE
-                }
-            }
-        })
-        model.scrolledToTop.observe(viewLifecycleOwner) {
-            if (it) binding.mediaSourceRecycler.scrollToPosition(0)
-        }
-
+    private fun setupMediaObserver() {
         continueEp = model.continueMedia ?: false
         model.getMedia().observe(viewLifecycleOwner) {
             if (it != null) {
-                if (this::media.isInitialized) {
-                    if (it.manga != null && it.manga?.chapters == null) {
-                        it.manga?.chapters = media.manga?.chapters
-                    }
-                }
-                media = it
-                progress = View.GONE
-                binding.mediaInfoProgressBar.visibility = progress
+                handleMediaLoaded(it)
+            }
+        }
+    }
 
-                if (media.format in setOf("MANGA", "ONE SHOT", "MANHWA", "MANHUA", "ONE_SHOT", "DOUJINSHI") || (media.format == "LOCAL" && media.manga != null)) {
-                    // For LOCAL
-                    if (media.format != "LOCAL" || media.selected == null) {
-                        media.selected = model.loadSelected(media)
-                    }
+    private fun handleMediaLoaded(it: Media) {
+        if (this::media.isInitialized) {
+            if (it.manga != null && it.manga.chapters == null) {
+                it.manga.chapters = media.manga?.chapters
+            }
+        }
+        media = it
+        progress = View.GONE
+        binding.progressVisibility = progress
 
-                    subscribed =
-                        SubscriptionHelper.getSubscriptions().containsKey(media.id)
+        val isSupported = media.format in setOf("MANGA", "ONE SHOT", "MANHWA", "MANHUA", "ONE_SHOT", "DOUJINSHI") ||
+                (media.format == "LOCAL" && media.manga != null)
 
-                    style = media.selected!!.recyclerStyle
-                    reverse = media.selected!!.recyclerReversed
+        if (!isSupported) {
+            binding.notSupported = getString(R.string.not_supported, media.format ?: "")
+            return
+        }
 
-                    if (!loaded) {
-                        model.mangaReadSources = if (media.isAdult) HMangaSources else MangaSources
+        if (media.format != "LOCAL" || media.selected == null) {
+            media.selected = model.loadSelected(media)
+        }
 
-                        headerAdapter = MangaReadAdapter(it, this, model.mangaReadSources!!)
-                        headerAdapter.scanlatorSelectionListener = this
-                        chapterAdapter =
-                            MangaChapterAdapter(
-                                style ?: PrefManager.getVal(PrefName.MangaDefaultView), media, this
-                            )
+        subscribed = SubscriptionHelper.getSubscriptions().containsKey(media.id)
+        style = media.selected!!.recyclerStyle
+        reverse = media.selected!!.recyclerReversed
 
-                        for (download in downloadManager.mangaDownloadedTypes) {
-                            if (media.compareName(download.titleName)) {
-                                chapterAdapter.stopDownload(download.uniqueName)
-                            }
-                        }
+        if (!loaded) {
+            initializeAdaptersAndLoad(it)
+        } else {
+            reload()
+        }
+    }
 
-                        binding.mediaSourceRecycler.adapter =
-                            ConcatAdapter(headerAdapter, chapterAdapter)
+    private fun initializeAdaptersAndLoad(it: Media) {
+        model.mangaReadSources = if (media.isAdult) HMangaSources else MangaSources
 
-                        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-                            val ctx = context
-                            val offline =
-                                (ctx != null && !isOnline(ctx)) || PrefManager.getVal(PrefName.OfflineMode)
-                            if (offline && media.format != "LOCAL") media.selected!!.sourceIndex =
-                                model.mangaReadSources!!.list.lastIndex
-                            model.loadMangaChapters(media, media.selected!!.sourceIndex)
-                        }
-                        loaded = true
-                    } else {
-                        reload()
-                    }
-                } else {
-                    binding.mediaNotSupported.visibility = View.VISIBLE
-                    binding.mediaNotSupported.text =
-                        getString(R.string.not_supported, media.format ?: "")
-                }
+        headerAdapter = MangaReadAdapter(it, this, model.mangaReadSources!!)
+        headerAdapter.scanlatorSelectionListener = this
+        chapterAdapter = MangaChapterAdapter(
+            style ?: PrefManager.getVal(PrefName.MangaDefaultView), media, this
+        )
+
+        for (download in downloadManager.mangaDownloadedTypes) {
+            if (media.compareName(download.titleName)) {
+                chapterAdapter.stopDownload(download.uniqueName)
             }
         }
 
-        model.getMangaChapters().observe(viewLifecycleOwner) { _ ->
-            updateChapters()
+        binding.mediaSourceRecycler.adapter = ConcatAdapter(headerAdapter, chapterAdapter)
+
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val ctx = context
+            val offline = (ctx != null && !isOnline(ctx)) || PrefManager.getVal(PrefName.OfflineMode)
+            if (offline && media.format != "LOCAL") {
+                media.selected!!.sourceIndex = model.mangaReadSources!!.list.lastIndex
+            }
+            model.loadMangaChapters(media, media.selected!!.sourceIndex)
         }
+        loaded = true
     }
 
     override fun onScanlatorsSelected() {
@@ -315,6 +335,7 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
             Toast.makeText(requireContext(), "All downloads completed!", Toast.LENGTH_SHORT).show()
         }
     }
+
     private suspend fun downloadChapterSequentially(chapter: MangaChapter) {
         withContext(Dispatchers.IO) {
             onMangaChapterDownloadClick(chapter)
@@ -322,79 +343,143 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
         }
     }
 
-
     private fun updateChapters() {
-        val loadedChapters = model.getMangaChapters().value
-        if (loadedChapters != null) {
-            val chapters = loadedChapters[media.selected!!.sourceIndex]
-            if (chapters != null) {
-                headerAdapter.options = getScanlators(chapters)
-                val filteredChapters =
-                    if (model.mangaReadSources?.get(media.selected!!.sourceIndex) is OfflineMangaParser) {
-                        chapters
-                    } else {
-                        chapters.filterNot { (_, chapter) ->
-                            chapter.scanlator in headerAdapter.hiddenScanlators
-                        }
-                    }
+        val loadedChapters = model.getMangaChapters().value ?: return
+        val chapters = loadedChapters[media.selected!!.sourceIndex] ?: return
 
-                media.manga?.chapters = filteredChapters.toMutableMap()
+        headerAdapter.options = getScanlators(chapters)
+        val filteredChapters = filterChaptersByScanlator(chapters)
+        media.manga?.chapters = filteredChapters.toMutableMap()
 
-                //CHIP GROUP
-                val total = filteredChapters.size
-                val divisions = total.toDouble() / 10
-                start = 0
-                end = null
-                val limit = when {
-                    (divisions < 25) -> 25
-                    (divisions < 50) -> 50
-                    else -> 100
-                }
-                headerAdapter.clearChips()
-                if (total > limit) {
-                    val arr = filteredChapters.keys.toTypedArray()
-                    val stored = ceil((total).toDouble() / limit).toInt()
+        setupChapterChips(filteredChapters)
+        headerAdapter.subscribeButton(true)
+        reload()
+    }
 
-                    val anilistEp = (media.userProgress ?: 0).plus(1)
-                    val appEp = PrefManager.getCustomVal<String?>(
-                        "${media.id}_current_ep", ""
-                    )?.let { MediaNameAdapter.findChapterNumber(it)?.toInt() ?: it.toIntOrNull() } ?: 1
-                    val targetChpNum = (if (anilistEp > appEp) anilistEp else appEp).toFloat()
-
-                    var targetIndex = arr.indexOfFirst { key ->
-                        val chObj = filteredChapters[key]
-                        val num = MediaNameAdapter.findChapterNumber(chObj?.number ?: key)
-                        num != null && (num == targetChpNum || num.toInt() == targetChpNum.toInt())
-                    }
-                    if (targetIndex == -1) {
-                        val targetIdx = targetChpNum.toInt() - 1
-                        if (targetIdx in arr.indices) {
-                            targetIndex = targetIdx
-                        }
-                    }
-
-                    val targetChip = if (targetIndex >= 0) (targetIndex / limit).coerceIn(0, stored - 1) else 0
-                    val position = if (media.selected!!.chip == 0 && targetChip > 0) {
-                        media.selected!!.chip = targetChip
-                        targetChip
-                    } else {
-                        clamp(media.selected!!.chip, 0, stored - 1)
-                    }
-                    val last = if (position + 1 == stored) total else (limit * (position + 1))
-                    start = limit * (position)
-                    end = last - 1
-                    headerAdapter.updateChips(
-                        limit,
-                        arr,
-                        (1..stored).toList().toTypedArray(),
-                        position
-                    )
-                }
-
-                headerAdapter.subscribeButton(true)
-                reload()
+    private fun filterChaptersByScanlator(chapters: MutableMap<String, MangaChapter>): Map<String, MangaChapter> {
+        val isOffline = model.mangaReadSources?.get(media.selected!!.sourceIndex) is OfflineMangaParser
+        val filtered = if (isOffline) {
+            chapters
+        } else {
+            chapters.filterNot { (_, chapter) ->
+                chapter.scanlator in headerAdapter.hiddenScanlators
             }
         }
+
+        val skipDuplicates = PrefManager.getVal<Boolean>(PrefName.SkipDuplicateChapters)
+        val isAllScanlators = headerAdapter.hiddenScanlators.isEmpty() || headerAdapter.hiddenScanlators.size >= headerAdapter.options.size
+        return if (skipDuplicates && isAllScanlators && headerAdapter.options.size > 1) {
+            deduplicateChapters(filtered)
+        } else {
+            filtered
+        }
+    }
+
+    private fun deduplicateChapters(chapters: Map<String, MangaChapter>): Map<String, MangaChapter> {
+        if (chapters.isEmpty()) return chapters
+        val byScanlator = chapters.values.groupBy { it.scanlator ?: "Unknown" }
+        if (byScanlator.size <= 1) return chapters
+
+        val sortedScanlators = byScanlator.entries.sortedByDescending { it.value.size }
+        val baseScanlator = sortedScanlators.first().key
+        val seenNumbers = mutableSetOf<String>()
+        val resultChapters = mutableSetOf<MangaChapter>()
+
+        for (chapter in byScanlator[baseScanlator] ?: emptyList()) {
+            val num = MediaNameAdapter.findChapterNumber(chapter.number)?.toString() ?: chapter.number
+            seenNumbers.add(num)
+            resultChapters.add(chapter)
+        }
+
+        for ((_, scanChapters) in sortedScanlators.drop(1)) {
+            for (chapter in scanChapters) {
+                val num = MediaNameAdapter.findChapterNumber(chapter.number)?.toString() ?: chapter.number
+                if (num !in seenNumbers) {
+                    seenNumbers.add(num)
+                    resultChapters.add(chapter)
+                }
+            }
+        }
+
+        return chapters.filterValues { it in resultChapters }
+    }
+
+    private fun setupChapterChips(filteredChapters: Map<String, MangaChapter>) {
+        val total = filteredChapters.size
+        val divisions = total.toDouble() / 10
+        start = 0
+        end = null
+        val limit = when {
+            divisions < 25 -> 25
+            divisions < 50 -> 50
+            else -> 100
+        }
+        headerAdapter.clearChips()
+        if (total > limit) {
+            val arr = filteredChapters.keys.toTypedArray()
+            val stored = ceil(total.toDouble() / limit).toInt()
+
+            val targetIndex = findTargetChapterIndex(filteredChapters, arr)
+            val position = if (targetIndex >= 0) {
+                val targetChip = (targetIndex / limit).coerceIn(0, stored - 1)
+                media.selected!!.chip = targetChip
+                targetChip
+            } else {
+                clamp(media.selected!!.chip, 0, stored - 1)
+            }
+            val last = if (position + 1 == stored) total else limit * (position + 1)
+            start = limit * position
+            end = last - 1
+            headerAdapter.updateChips(
+                limit,
+                arr,
+                (1..stored).toList().toTypedArray(),
+                position
+            )
+        }
+    }
+
+    private fun findTargetChapterIndex(
+        filteredChapters: Map<String, MangaChapter>,
+        arr: Array<String>
+    ): Int {
+        val anilistProgress = media.userProgress ?: 0
+        val anilistEp = anilistProgress + 1
+        val appEp = PrefManager.getCustomVal<String?>(
+            "${media.id}_current_ep", ""
+        )?.let { MediaNameAdapter.findChapterNumber(it)?.toInt() ?: it.toIntOrNull() } ?: 1
+        val targetChpNum = maxOf(anilistEp, appEp).toFloat()
+
+        fun findExact(target: Float): Int = arr.indexOfFirst { key ->
+            val chObj = filteredChapters[key]
+            val num = MediaNameAdapter.findChapterNumber(chObj?.number ?: key)
+            num != null && (num == target || num.toInt() == target.toInt())
+        }
+
+        var targetIndex = findExact(targetChpNum)
+        if (targetIndex == -1 && anilistProgress > 0) {
+            targetIndex = findExact(maxOf(anilistProgress, appEp).toFloat())
+        }
+        if (targetIndex == -1 && targetChpNum > 1f) {
+            var bestIdx = -1
+            var bestNum = -1f
+            arr.forEachIndexed { idx, key ->
+                val chObj = filteredChapters[key]
+                val num = MediaNameAdapter.findChapterNumber(chObj?.number ?: key)
+                if (num != null && num <= targetChpNum && num > bestNum) {
+                    bestNum = num
+                    bestIdx = idx
+                }
+            }
+            targetIndex = bestIdx
+        }
+        if (targetIndex == -1) {
+            val targetIdx = targetChpNum.toInt() - 1
+            if (targetIdx in arr.indices) {
+                targetIndex = targetIdx
+            }
+        }
+        return targetIndex
     }
 
     private fun getScanlators(chap: MutableMap<String, MangaChapter>?): List<String> {
@@ -442,17 +527,21 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
     fun onIconPressed(viewType: Int, rev: Boolean) {
         style = viewType
         reverse = rev
-        media.selected!!.recyclerStyle = style
-        media.selected!!.recyclerReversed = reverse
-        model.saveSelected(media.id, media.selected!!)
+        media.selected?.let { sel ->
+            sel.recyclerStyle = viewType
+            sel.recyclerReversed = rev
+            model.saveSelected(media.id, sel)
+        }
         reload()
     }
 
     fun onChipClicked(i: Int, s: Int, e: Int) {
-        media.selected!!.chip = i
         start = s
         end = e
-        model.saveSelected(media.id, media.selected!!)
+        media.selected?.let { sel ->
+            sel.chip = i
+            model.saveSelected(media.id, sel)
+        }
         reload()
     }
 
@@ -460,10 +549,12 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
     fun onNotificationPressed(subscribed: Boolean, source: String) {
         this.subscribed = subscribed
         saveSubscription(media, subscribed)
-        snackString(
-            if (subscribed) getString(R.string.subscribed_notification, source)
-            else getString(R.string.unsubscribed_notification)
-        )
+        val msg = if (subscribed) {
+            getString(R.string.subscribed_notification, source)
+        } else {
+            getString(R.string.unsubscribed_notification)
+        }
+        snackString(msg)
     }
 
     private fun setExtensionSettingsUiVisible(show: Boolean) {
@@ -486,7 +577,7 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
             var selectedSetting = allSettings[0]
             if (allSettings.size > 1) {
                 val names =
-                    allSettings.map { LanguageMapper.getLanguageName(it.lang) }.toTypedArray()
+                    allSettings.map { LanguageMapper.getLanguageName(it.legacyLang) }.toTypedArray()
                 requireContext().customAlertDialog().apply {
                     setTitle("Select a Source")
                     singleChoiceItems(names) { which ->
@@ -506,10 +597,8 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
                         }
                     }
                     show()
-
                 }
             } else {
-                // If there's only one setting, proceed with the fragment transaction
                 val fragment = MangaSourcePreferencesFragment.newInstance(selectedSetting.id)
                 parentFragmentManager.beginTransaction()
                     .setCustomAnimations(R.anim.slide_up, R.anim.slide_down)
@@ -517,11 +606,9 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
                     .addToBackStack(null)
                     .commit()
             }
-
             changeUIVisibility(false)
         } else {
-            Toast.makeText(requireContext(), "Source is not configurable", Toast.LENGTH_SHORT)
-                .show()
+            Toast.makeText(requireContext(), "Source is not configurable", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -536,80 +623,86 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
     }
 
     fun onMangaChapterDownloadClick(i: MangaChapter) {
-        activity?.let {
-            if (!isNotificationPermissionGranted()) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    ActivityCompat.requestPermissions(
-                        it,
-                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                        1
-                    )
+        val act = activity ?: return
+        if (!isNotificationPermissionGranted()) {
+            requestNotificationPermission(act)
+        }
+        if (!hasDirAccess(act)) {
+            (act as MediaDetailsActivity).accessAlertDialog(act.launcher) { success ->
+                if (success) {
+                    processChapterDownload(i)
+                } else {
+                    snackString(getString(R.string.download_permission_required))
                 }
             }
-            fun continueDownload() {
-                if (PrefManager.getVal<Boolean>(PrefName.DownloadWifiOnly) && !ani.dantotsu.isWifiConnected(requireContext())) {
-                    snackString(getString(R.string.download_wifi_only_warning))
-                    return
-                }
-                val uniqueNum = i.uniqueNumber()
-                if (chapterAdapter.isDownloading(uniqueNum) || chapterAdapter.isDownloaded(uniqueNum)) {
-                    return
-                }
-                chapterAdapter.startDownload(uniqueNum)
-                model.continueMedia = false
-                media.manga?.chapters?.get(uniqueNum)?.let { chapter ->
-                    val parser =
-                        model.mangaReadSources?.get(media.selected!!.sourceIndex) as? DynamicMangaParser
-                    parser?.let {
-                        // the service must start even if the user leaves the screen meanwhile
-                        val appContext = requireContext().applicationContext
-                        CoroutineScope(Dispatchers.IO).launch {
-                            try {
-                                val images = parser.imageList(chapter.sChapter)
+        } else {
+            processChapterDownload(i)
+        }
+    }
 
-                                // Create a download task
-                                val downloadTask = MangaDownloaderService.DownloadTask(
-                                    title = media.mainName(),
-                                    chapter = chapter.number,
-                                    scanlator = chapter.scanlator ?: "Unknown",
-                                    imageData = images,
-                                    sourceMedia = media,
-                                    retries = 25,
-                                    simultaneousDownloads = 2
-                                )
+    private fun requestNotificationPermission(act: android.app.Activity) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ActivityCompat.requestPermissions(
+                act,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                1
+            )
+        }
+    }
 
-                                val isAlreadyQueued = MangaServiceDataSingleton.downloadQueue.any { it.title == media.mainName() && (it.chapter == chapter.number || it.chapter == chapter.title) } ||
-                                                      MangaServiceDataSingleton.currentTasks.any { it.title == media.mainName() && (it.chapter == chapter.number || it.chapter == chapter.title) }
-                                if (!isAlreadyQueued) {
-                                    MangaServiceDataSingleton.downloadQueue.offer(downloadTask)
-                                }
+    private fun processChapterDownload(i: MangaChapter) {
+        if (PrefManager.getVal<Boolean>(PrefName.DownloadWifiOnly) && !ani.dantotsu.isWifiConnected(requireContext())) {
+            snackString(getString(R.string.download_wifi_only_warning))
+            return
+        }
+        val uniqueNum = i.uniqueNumber()
+        if (chapterAdapter.isDownloading(uniqueNum) || chapterAdapter.isDownloaded(uniqueNum)) {
+            return
+        }
+        chapterAdapter.startDownload(uniqueNum)
+        model.continueMedia = false
+        val chapter = media.manga?.chapters?.get(uniqueNum) ?: return
+        val parser = model.mangaReadSources?.get(media.selected!!.sourceIndex) as? DynamicMangaParser ?: return
 
-                                val intent = Intent(appContext, MangaDownloaderService::class.java)
-                                withContext(Dispatchers.Main) {
-                                    ContextCompat.startForegroundService(appContext, intent)
-                                }
-                                MangaServiceDataSingleton.isServiceRunning = true
-                            } catch (e: Exception) {
-                                withContext(Dispatchers.Main) {
-                                    if (_binding != null) chapterAdapter.purgeDownload(uniqueNum)
-                                }
-                            }
-                        }
-                    }
+        // the service must start even if the user leaves the screen meanwhile
+        val appContext = requireContext().applicationContext
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                executeDownloadTask(appContext, parser, chapter)
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main) {
+                    if (_binding != null) chapterAdapter.purgeDownload(uniqueNum)
                 }
-            }
-            if (!hasDirAccess(it)) {
-                (it as MediaDetailsActivity).accessAlertDialog(it.launcher) { success ->
-                    if (success) {
-                        continueDownload()
-                    } else {
-                        snackString(getString(R.string.download_permission_required))
-                    }
-                }
-            } else {
-                continueDownload()
             }
         }
+    }
+
+    private suspend fun executeDownloadTask(appContext: Context, parser: DynamicMangaParser, chapter: MangaChapter) {
+        val images = parser.imageList(chapter.sChapter)
+        val downloadTask = MangaDownloaderService.DownloadTask(
+            title = media.mainName(),
+            chapter = chapter.number,
+            scanlator = chapter.scanlator ?: "Unknown",
+            imageData = images,
+            sourceMedia = media,
+            retries = 25,
+            simultaneousDownloads = 2
+        )
+
+        val isAlreadyQueued = MangaServiceDataSingleton.downloadQueue.any {
+            it.title == media.mainName() && (it.chapter == chapter.number || it.chapter == chapter.title)
+        } || MangaServiceDataSingleton.currentTasks.any {
+            it.title == media.mainName() && (it.chapter == chapter.number || it.chapter == chapter.title)
+        }
+        if (!isAlreadyQueued) {
+            MangaServiceDataSingleton.downloadQueue.offer(downloadTask)
+        }
+
+        val intent = Intent(appContext, MangaDownloaderService::class.java)
+        withContext(Dispatchers.Main) {
+            ContextCompat.startForegroundService(appContext, intent)
+        }
+        MangaServiceDataSingleton.isServiceRunning = true
     }
 
     private fun isNotificationPermissionGranted(): Boolean {
@@ -621,7 +714,6 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
         }
         return true
     }
-
 
     fun onMangaChapterRemoveDownloadClick(i: MangaChapter) {
         downloadManager.removeDownload(
@@ -702,7 +794,6 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
         }
     }
 
-
     @SuppressLint("NotifyDataSetChanged")
     private fun reload() {
         val selected = model.loadSelected(media)
@@ -726,7 +817,7 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
                     .slice(start..(end ?: (media.manga!!.chapters!!.size - 1)))
             )
             if (reverse)
-                arr = (arr.reversed() as? ArrayList<MangaChapter>) ?: arr
+                arr = ArrayList(arr.reversed())
         }
         chapterAdapter.arr = arr
         chapterAdapter.updateType(style ?: PrefManager.getVal(PrefName.MangaDefaultView))
@@ -771,7 +862,7 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
     private var state: Parcelable? = null
     override fun onResume() {
         super.onResume()
-        binding.mediaInfoProgressBar.visibility = progress
+        binding.progressVisibility = progress
         binding.mediaSourceRecycler.layoutManager?.onRestoreInstanceState(state)
 
         requireActivity().setNavigationTheme()

@@ -1,5 +1,6 @@
 package ani.dantotsu.media.manga.mangareader
 
+import ani.dantotsu.util.orDefault
 import android.animation.ObjectAnimator
 import android.content.res.Resources.getSystem
 import android.graphics.Bitmap
@@ -9,8 +10,6 @@ import android.view.ViewGroup
 import androidx.core.view.updateLayoutParams
 import androidx.recyclerview.widget.RecyclerView
 import ani.dantotsu.R
-import ani.dantotsu.databinding.ItemChapterTransitionBinding
-import ani.dantotsu.databinding.ItemImageBinding
 import ani.dantotsu.media.manga.MangaChapter
 import ani.dantotsu.settings.CurrentReaderSettings
 import ani.dantotsu.settings.CurrentReaderSettings.Directions.LEFT_TO_RIGHT
@@ -24,12 +23,15 @@ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.davemorrissey.labs.subscaleview.decoder.DecoderFactory
 import com.davemorrissey.labs.subscaleview.decoder.ImageRegionDecoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.withContext
+
+private const val PAGE_TIMEOUT_MS = 20_000L
 
 open class ImageAdapter(
     activity: MangaReaderActivity,
@@ -71,17 +73,21 @@ open class ImageAdapter(
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
         return if (viewType == VIEW_TYPE_TRANSITION) {
-            val binding = ItemChapterTransitionBinding.inflate(
-                LayoutInflater.from(parent.context), parent, false
-            )
-            TransitionViewHolder(binding)
+            val ui = TransitionUi()
+            val view = androidx.compose.ui.platform.ComposeView(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setViewCompositionStrategy(androidx.compose.ui.platform.ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+                setContent { ani.dantotsu.ui.theme.DantotsuTheme { ChapterTransition(ui) } }
+            }
+            TransitionViewHolder(view, ui)
         } else {
-            val binding = ItemImageBinding.inflate(LayoutInflater.from(parent.context), parent, false)
-            ImageViewHolder(binding)
+            ImageViewHolder(readerPageView(parent.context))
         }
     }
 
-    inner class ImageViewHolder(binding: ItemImageBinding) : RecyclerView.ViewHolder(binding.root)
+    inner class ImageViewHolder(view: View) : RecyclerView.ViewHolder(view)
 
     open suspend fun loadBitmap(position: Int, parent: View): Bitmap? {
         val pageItem = items.getOrNull(position) as? ReaderItem.Page ?: return null
@@ -100,37 +106,36 @@ open class ImageAdapter(
         return activity.loadBitmap(link, transforms, pageItem.image)
     }
 
+    /**
+     * The fetch blocks inside Glide or the extension and does not notice cancellation, so it is
+     * awaited from outside: a request that never answers gives up instead of spinning forever.
+     */
+    private suspend fun loadBitmapOrTimeout(position: Int, parent: View): Bitmap? {
+        val load = activity.lifecycleScope.async { loadBitmap(position, parent) }
+        return withTimeoutOrNull(PAGE_TIMEOUT_MS) { load.await() } ?: run {
+            load.cancel()
+            null
+        }
+    }
+
     override suspend fun loadImage(position: Int, parent: View): Boolean {
         val imageView = parent.findViewById<SubsamplingScaleImageView>(R.id.imgProgImageNoGestures)
             ?: return false
         val progress = parent.findViewById<View>(R.id.imgProgProgress) ?: return false
-
-        val errorView = parent.findViewById<View>(R.id.imgProgError)
 
         // Captured now: a chapter prepended while this page loads shifts every position.
         val sizeKey = itemSizeKey(position)
         parent.setTag(R.id.imgProgImageNoGestures, null)
         imageView.recycle()
         imageView.visibility = View.GONE
-        errorView?.visibility = View.GONE
         progress.visibility = View.VISIBLE
 
-        var bitmap = loadBitmap(position, parent)
+        var bitmap = loadBitmapOrTimeout(position, parent)
         if (bitmap == null && currentCoroutineContext().isActive) {
             delay(350)
-            bitmap = loadBitmap(position, parent)
+            bitmap = loadBitmapOrTimeout(position, parent)
         }
         if (bitmap == null) {
-            // Every route failed: show a Retry instead of spinning forever.
-            if (currentCoroutineContext().isActive) {
-                progress.visibility = View.GONE
-                errorView?.visibility = View.VISIBLE
-                parent.findViewById<View>(R.id.imgProgRetry)?.setOnClickListener {
-                    val pos = (parent.parent as? RecyclerView)?.getChildAdapterPosition(parent)
-                        ?.takeIf { it != RecyclerView.NO_POSITION } ?: position
-                    activity.lifecycleScope.launch { loadImage(pos, parent) }
-                }
-            }
             return false
         }
 
@@ -140,48 +145,11 @@ open class ImageAdapter(
 
         parent.setTag(R.id.imgProgImageNoGestures, bitmap)
 
-        var sWidth = getSystem().displayMetrics.widthPixels
-        var sHeight = getSystem().displayMetrics.heightPixels
-
-        if (settings.layout != PAGED)
-            parent.updateLayoutParams {
-                if (settings.direction != LEFT_TO_RIGHT && settings.direction != RIGHT_TO_LEFT) {
-                    sHeight =
-                        if (settings.wrapImages) bitmap.height else (sWidth * bitmap.height * 1f / bitmap.width).toInt()
-                    height = sHeight
-                    sizeKey?.let { knownItemSize[it] = sHeight }
-                } else {
-                    sWidth =
-                        if (settings.wrapImages) bitmap.width else (sHeight * bitmap.width * 1f / bitmap.height).toInt()
-                    width = sWidth
-                    sizeKey?.let { knownItemSize[it] = sWidth }
-                }
-            }
-
-        // Apply image quality scaling when the bitmap is larger than screen and quality mode requires it.
-        // FAST: skip (SSIV's own GPU bilinear is fine). BALANCED/LANCZOS: pre-scale on IO thread.
-        val quality = settings.imageQuality ?: CurrentReaderSettings.ImageQuality.FAST
-        if (quality != CurrentReaderSettings.ImageQuality.FAST &&
-            (bitmap.width > sWidth || bitmap.height > sHeight)
-        ) {
-            val targetW: Int
-            val targetH: Int
-            val bitmapRatio = bitmap.width.toFloat() / bitmap.height
-            val screenRatio = sWidth.toFloat() / sHeight
-            if (bitmapRatio > screenRatio) {
-                targetW = sWidth
-                targetH = (sWidth / bitmapRatio).toInt().coerceAtLeast(1)
-            } else {
-                targetH = sHeight
-                targetW = (sHeight * bitmapRatio).toInt().coerceAtLeast(1)
-            }
-            val scaled = withContext(Dispatchers.IO) {
-                scaleBitmap(bitmap, targetW, targetH, quality)
-            }
-            bitmap = scaled
-            if (!currentCoroutineContext().isActive) {
-                return false
-            }
+        val (sWidth, sHeight) = calculateDimensions(parent, bitmap, sizeKey)
+        val quality = settings.imageQuality.orDefault(CurrentReaderSettings.ImageQuality.FAST)
+        if (quality != CurrentReaderSettings.ImageQuality.FAST && (bitmap.width > sWidth || bitmap.height > sHeight)) {
+            bitmap = maybeScaleBitmap(bitmap, sWidth, sHeight, quality)
+            if (!currentCoroutineContext().isActive) return false
             parent.setTag(R.id.imgProgImageNoGestures, bitmap)
         }
 
@@ -202,7 +170,7 @@ open class ImageAdapter(
         val parentArea = sWidth * sHeight * 1f
         val bitmapArea = bitmap.width * bitmap.height * 1f
         val scale =
-            if (parentArea < bitmapArea) (bitmapArea / parentArea) else (parentArea / bitmapArea)
+            if (parentArea < bitmapArea) bitmapArea / parentArea else parentArea / bitmapArea
 
         imageView.maxScale = scale * 1.1f
         imageView.minScale = scale
@@ -315,4 +283,46 @@ open class ImageAdapter(
             activity.findViewById<SubsamplingScaleImageView>(R.id.imgProgImageNoGestures)
         imageView.setScaleAndCenter(zoom, imageView.center)
     }
+    private fun calculateDimensions(parent: View, bitmap: Bitmap, sizeKey: String?): Pair<Int, Int> {
+        var sWidth = getSystem().displayMetrics.widthPixels
+        var sHeight = getSystem().displayMetrics.heightPixels
+
+        if (settings.layout != PAGED) {
+            parent.updateLayoutParams {
+                if (settings.direction != LEFT_TO_RIGHT && settings.direction != RIGHT_TO_LEFT) {
+                    sHeight = if (settings.wrapImages) bitmap.height else (sWidth * bitmap.height * 1f / bitmap.width).toInt()
+                    height = sHeight
+                    sizeKey?.let { knownItemSize[it] = sHeight }
+                } else {
+                    sWidth = if (settings.wrapImages) bitmap.width else (sHeight * bitmap.width * 1f / bitmap.height).toInt()
+                    width = sWidth
+                    sizeKey?.let { knownItemSize[it] = sWidth }
+                }
+            }
+        }
+        return Pair(sWidth, sHeight)
+    }
+
+    private suspend fun maybeScaleBitmap(
+        bitmap: Bitmap,
+        sWidth: Int,
+        sHeight: Int,
+        quality: CurrentReaderSettings.ImageQuality
+    ): Bitmap {
+        val targetW: Int
+        val targetH: Int
+        val bitmapRatio = bitmap.width.toFloat() / bitmap.height
+        val screenRatio = sWidth.toFloat() / sHeight
+        if (bitmapRatio > screenRatio) {
+            targetW = sWidth
+            targetH = (sWidth / bitmapRatio).toInt().coerceAtLeast(1)
+        } else {
+            targetH = sHeight
+            targetW = (sHeight * bitmapRatio).toInt().coerceAtLeast(1)
+        }
+        return withContext(Dispatchers.IO) {
+            scaleBitmap(bitmap, targetW, targetH, quality)
+        }
+    }
+
 }
