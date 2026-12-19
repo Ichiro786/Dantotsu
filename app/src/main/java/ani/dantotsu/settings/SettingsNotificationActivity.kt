@@ -127,8 +127,9 @@ object NotificationScreen : SettingsScreen(
                             android.net.Uri.parse("package:$packageName")))
                     } else {
                         // stop the WorkManager jobs, otherwise every check runs twice
-                        TaskScheduler.create(this, false).cancelAllTasks()
-                        TaskScheduler.create(this, true).scheduleAllTasks(this)
+                        // `this` here is the dialog builder, not a Context
+                        TaskScheduler.create(host.activity, false).cancelAllTasks()
+                        TaskScheduler.create(host.activity, true).scheduleAllTasks(host.activity)
                     }
                     host.refresh()
                 }
