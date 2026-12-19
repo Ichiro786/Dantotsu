@@ -3,6 +3,8 @@
 package eu.kanade.tachiyomi.source.model
 
 import kotlinx.serialization.json.JsonObject
+import java.io.ObjectInputStream
+import java.io.ObjectOutputStream
 
 class SChapterImpl : SChapter {
 
@@ -16,13 +18,19 @@ class SChapterImpl : SChapter {
 
     override var chapter_number: Float = -1f
 
+    // The source's own number when it gave one (tachiyomix 1.7 allows "12a"); chapter_number keeps
+    // the value the app sorts by. Saved by the hooks below so the serialVersionUID stays the same.
+    @Transient
+    private var rawNumber: String? = null
+
     override var number: String?
-        get() = if (chapter_number >= 0) {
+        get() = rawNumber ?: if (chapter_number >= 0) {
             if (chapter_number % 1.0f == 0.0f) chapter_number.toInt().toString() else chapter_number.toString()
         } else null
         set(value) {
-            val num = value?.toFloatOrNull()
-            if (num != null) chapter_number = num
+            val number = value?.trim()?.ifEmpty { null }
+            rawNumber = number?.takeIf { it.toFloatOrNull() == null && parseChapterNumber(it) != null }
+            parseChapterNumber(number)?.let { chapter_number = it }
         }
 
     override var scanlator: String?
@@ -36,6 +44,27 @@ class SChapterImpl : SChapter {
     override var language: String? = null
 
     override var locked: Boolean = false
+        set(value) {
+            field = value
+            // A plain locked flag replaces any finer access state set before it
+            _contentAccess = null
+        }
+
+    @Transient
+    private var _contentAccess: SChapter.ContentAccess? = null
+
+    override var contentAccess: SChapter.ContentAccess
+        get() = _contentAccess ?: if (locked) SChapter.ContentAccess.Locked else SChapter.ContentAccess.Open
+        set(value) {
+            locked = value is SChapter.ContentAccess.Locked || value is SChapter.ContentAccess.Scheduled
+            _contentAccess = value
+        }
+
+    @Transient
+    override var stats: SChapter.Stats = SChapter.Stats()
+
+    @Transient
+    override var hasMusic: Boolean = false
 
     override var note: String? = null
 
@@ -50,21 +79,19 @@ class SChapterImpl : SChapter {
             _memo = value
         }
 
-    // memo (a JsonObject, not java-Serializable) is kept across the app's java
-    // serialization (saved show responses, chapter cache) as its JSON string: extensions
-    // put ids/tokens there that later requests need. Streams written before this have no
-    // memo and read back as an empty one.
-    private fun writeObject(out: java.io.ObjectOutputStream) {
+    private fun writeObject(out: ObjectOutputStream) {
         out.defaultWriteObject()
-        out.writeObject(memo.toString())
+        out.writeMemo(_memo)
+        out.writeChapterExtras(ChapterExtras(rawNumber, _contentAccess, stats, hasMusic))
     }
 
-    private fun readObject(input: java.io.ObjectInputStream) {
+    private fun readObject(input: ObjectInputStream) {
         input.defaultReadObject()
-        _memo = runCatching {
-            (input.readObject() as? String)?.let {
-                kotlinx.serialization.json.Json.parseToJsonElement(it) as? JsonObject
-            }
-        }.getOrNull() ?: JsonObject(emptyMap())
+        _memo = input.readMemo() ?: JsonObject(emptyMap())
+        val extras = input.readChapterExtras()
+        rawNumber = extras.number
+        _contentAccess = extras.contentAccess
+        stats = extras.stats
+        hasMusic = extras.hasMusic
     }
 }

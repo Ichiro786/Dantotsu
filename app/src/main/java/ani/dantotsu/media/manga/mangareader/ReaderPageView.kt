@@ -6,13 +6,14 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.view.LayoutInflater
-import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
+import androidx.core.content.res.ResourcesCompat
+import com.google.android.material.color.MaterialColors
 import androidx.recyclerview.widget.RecyclerView
 import ani.dantotsu.NoGestureSubsamplingImageView
 import ani.dantotsu.R
 import com.alexvasilkov.gestures.views.GestureFrameLayout
-import com.google.android.material.button.MaterialButton
 
 /**
  * Builds one reader page: a zoomable frame holding the image, its loading spinner and a cover view.
@@ -49,30 +50,27 @@ fun readerPageView(context: Context): GestureFrameLayout {
                     FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER)
                 )
                 addView(View(context).apply { id = R.id.imgProgCover }, FrameLayout.LayoutParams(matchParent, matchParent))
-                // Shown instead of an endless spinner when a page could not be loaded (ImageAdapter.loadImage).
+                // above the cover so it takes the tap; shown when the page could not be loaded
                 addView(
-                    LinearLayout(context).apply {
-                        id = R.id.imgProgError
-                        orientation = LinearLayout.VERTICAL
-                        gravity = Gravity.CENTER
+                    TextView(context).apply {
+                        id = R.id.imgProgRetry
                         visibility = View.GONE
+                        gravity = Gravity.CENTER
+                        setText(R.string.tap_to_retry)
+                        textSize = 14f
+                        typeface = ResourcesCompat.getFont(context, R.font.poppins_semi_bold)
+                        setTextColor(MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnBackground))
+                        val icon = ContextCompat.getDrawable(context, R.drawable.ic_round_refresh_24)?.mutate()
+                        icon?.setTint(currentTextColor)
+                        setCompoundDrawablesRelativeWithIntrinsicBounds(null, icon, null, null)
+                        compoundDrawablePadding = (8 * resources.displayMetrics.density).toInt()
                         val pad = (16 * resources.displayMetrics.density).toInt()
                         setPadding(pad, pad, pad, pad)
-                        addView(TextView(context).apply {
-                            gravity = Gravity.CENTER
-                            setText(R.string.reader_page_failed)
-                            textSize = 14f
-                        })
-                        addView(
-                            MaterialButton(context).apply {
-                                id = R.id.imgProgRetry
-                                setText(R.string.reader_retry)
-                                setIconResource(R.drawable.ic_round_refresh_24)
-                            },
-                            LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = pad / 2 }
-                        )
+                        isFocusable = true
                     },
-                    FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER)
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+                    )
                 )
             },
             FrameLayout.LayoutParams(matchParent, matchParent)

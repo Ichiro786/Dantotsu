@@ -1,6 +1,9 @@
 package ani.dantotsu.home
 
 import android.content.Context
+import ani.dantotsu.ui.adaptive.screenLayout
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.ConcatAdapter
 import android.content.Intent
 import android.view.View
 import android.view.animation.LayoutAnimationController
@@ -31,6 +34,27 @@ import ani.dantotsu.toast
 import com.bumptech.glide.Glide
 
 object HomePageAdapterHelper {
+    /**
+     * The Anime and Manga tabs: the header across the top, then the popular list. On TVs and tablets
+     * that list is a grid of wide cards instead of one card per line, so a wide screen is filled.
+     */
+    fun pageLayout(context: Context, adapter: ConcatAdapter): LinearLayoutManager {
+        if (!context.screenLayout().isBigScreen) return LinearLayoutManager(context)
+        val widthDp = context.resources.configuration.screenWidthDp
+        val columns = (widthDp / BIG_CARD_WIDTH_DP).coerceAtLeast(2)
+        return GridLayoutManager(context, columns).apply {
+            spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+                // the first adapter is the header and the last the loading row; both take the whole width
+                override fun getSpanSize(position: Int): Int {
+                    val last = adapter.itemCount - 1
+                    return if (position == 0 || position == last) columns else 1
+                }
+            }
+        }
+    }
+
+    private const val BIG_CARD_WIDTH_DP = 400
+
 
     fun handlePopularResults(
         it: AniMangaSearchResults,
@@ -107,26 +131,21 @@ object HomePageAdapterHelper {
                     toast(context.getString(R.string.login))
                 }
             }
-            MediaServiceType.MAL -> {
-                val malUsername = MAL.username
-                if (!malUsername.isNullOrBlank()) {
-                    openLinkInCustomTab("https://myanimelist.net/profile/$malUsername")
-                } else {
-                    toast(context.getString(R.string.login))
+            // MAL, MangaBaka and Comick open the native profile built from their own data.
+            MediaServiceType.MAL, MediaServiceType.MANGABAKA, MediaServiceType.COMICK -> {
+                val service = MediaServiceType.current()
+                val loggedIn = when (service) {
+                    MediaServiceType.MAL -> !MAL.username.isNullOrBlank()
+                    MediaServiceType.MANGABAKA -> MangaBaka.token != null
+                    else -> Comick.token != null
                 }
-            }
-            MediaServiceType.MANGABAKA -> {
-                val uid = MangaBaka.userId
-                if (!uid.isNullOrBlank()) {
-                    openLinkInCustomTab("https://mangabaka.org/u/$uid")
-                } else {
-                    toast(context.getString(R.string.login))
-                }
-            }
-            MediaServiceType.COMICK -> {
-                val username = Comick.username
-                if (!username.isNullOrBlank()) {
-                    openLinkInCustomTab(context.getString(R.string.comick_link, username))
+                if (loggedIn) {
+                    ContextCompat.startActivity(
+                        context,
+                        Intent(context, ani.dantotsu.profile.service.ServiceProfileActivity::class.java)
+                            .putExtra(ani.dantotsu.profile.service.ServiceProfileActivity.EXTRA_SERVICE, service.id),
+                        null
+                    )
                 } else {
                     toast(context.getString(R.string.login))
                 }

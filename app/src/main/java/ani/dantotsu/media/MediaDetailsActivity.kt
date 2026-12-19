@@ -1,5 +1,8 @@
 package ani.dantotsu.media
 
+import ani.dantotsu.connections.mangabaka.MangaBaka
+import ani.dantotsu.connections.comick.Comick
+import ani.dantotsu.connections.MediaServiceType
 import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
 import android.content.Intent
@@ -19,6 +22,8 @@ import android.widget.ImageView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.appcompat.content.res.AppCompatResources
 import androidx.core.content.ContextCompat
 import androidx.core.text.bold
@@ -147,7 +152,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
         compactSubtitlesVisible = subsEnabled
         compactPlayerManager?.mpvView?.applyRuntimePreferences()
         compactSubtitleManager?.setupSubFormatting()
-        playerView.findViewById<Xubtitle>(R.id.customSubtitleView)?.let { customSub ->
+        playerView.customSubtitleView.let { customSub ->
             compactSubtitleManager?.applySubtitleStyles(customSub)
         }
         if (compactPlayerManager?.isInitialized == true) {
@@ -283,7 +288,11 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
             syncExtensionPrefsUi()
         }
 
-        binding.mediaBottomBarContainer?.setPadding(0, 0, 0, navBarHeight)
+        if (binding.bigScreen) {
+            binding.mediaViewPagerContainer.setPadding(0, 0, 0, navBarHeight)
+        } else {
+            binding.mediaBottomBarContainer?.setPadding(0, 0, 0, navBarHeight)
+        }
 
         AndroidBug5497Workaround.assistActivity(this) { keyboardVisible ->
             navBar.visibility = if (keyboardVisible) View.GONE else View.VISIBLE
@@ -385,7 +394,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
     }
 
     private fun createFavButton(targetMedia: Media, rescueMode: Boolean): PopImageButton? {
-        return if (Anilist.userid != null && !rescueMode) {
+        return if (Anilist.userid != null && !rescueMode && MediaServiceType.anilistFeatures()) {
             if (targetMedia.isFav) {
                 binding.mediaFav.setImageDrawable(
                     AppCompatResources.getDrawable(this, R.drawable.ic_round_favorite_24)
@@ -411,7 +420,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
     }
 
     private fun syncMediaFavStateIfNeeded(favButton: PopImageButton?, rescueMode: Boolean) {
-        if (rescueMode || Anilist.userid == null || favButton == null || media.isFav || isFavSyncRunning) return
+        if (rescueMode || !MediaServiceType.anilistFeatures() || Anilist.userid == null || favButton == null || media.isFav || isFavSyncRunning) return
         isFavSyncRunning = true
         scope.launch {
             try {
@@ -479,22 +488,27 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
             binding.mediaAddToList.setText(R.string.add_list)
         }
         updateMediaTotalText()
+        updateBigScreenHeader()
+    }
+
+    /** What to sign in to before the list editor opens (the service whose list it edits), or null. */
+    private fun listSignInMessage(rescueMode: Boolean): String? = when {
+        rescueMode || MediaServiceType.current() == MediaServiceType.MAL -> "Please login to MAL".takeIf { MAL.token == null }
+        // MangaBaka has no anime; those are edited the AniList way.
+        MediaServiceType.current() == MediaServiceType.MANGABAKA && media.anime == null ->
+            "Please login to MangaBaka".takeIf { MangaBaka.token == null }
+        MediaServiceType.current() == MediaServiceType.COMICK -> "Please login to Comick".takeIf { Comick.token == null }
+        else -> getString(R.string.please_login_anilist).takeIf { Anilist.userid == null }
     }
 
     private fun setupAddToListButton(rescueMode: Boolean) {
         updateMediaProgressUi(rescueMode)
         binding.mediaAddToList.setOnClickListener {
-            if (rescueMode) {
-                if (MAL.token != null) {
-                    if (supportFragmentManager.findFragmentByTag("dialog") == null) {
-                        MediaListDialogFragment().show(supportFragmentManager, "dialog")
-                    }
-                } else snackString("Please login to MAL")
-            } else if (Anilist.userid != null) {
-                if (supportFragmentManager.findFragmentByTag("dialog") == null) {
-                    MediaListDialogFragment().show(supportFragmentManager, "dialog")
-                }
-            } else snackString(getString(R.string.please_login_anilist))
+            val signIn = listSignInMessage(rescueMode)
+            if (signIn != null) snackString(signIn)
+            else if (supportFragmentManager.findFragmentByTag("dialog") == null) {
+                MediaListDialogFragment().show(supportFragmentManager, "dialog")
+            }
         }
         binding.mediaAddToList.setOnLongClickListener {
             PrefManager.setCustomVal("${media.id}_progressDialog", true)
@@ -610,11 +624,59 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
         adult = media.isAdult
         setupViewPagerAdapter(viewPager)
 
-        val commentsEnabled = PrefManager.getVal<Int>(PrefName.CommentsEnabled) == 1 && !rescueMode
+        val commentsEnabled = commentsAvailable()
         selected = if (!commentsEnabled && media.selected!!.window == 2) 1 else media.selected!!.window
         binding.mediaTitle.translationX = -screenWidth
 
         setupBottomNavTabs(commentsEnabled, rescueMode, isDownload)
+        setupBigScreenFocus()
+    }
+
+    /** The big-screen header's facts line and its Watch/Read button. */
+    private fun updateBigScreenHeader() {
+        val big = binding.big ?: return
+        big.facts.text = listOfNotNull(
+            media.format?.replace('_', ' '),
+            media.startDate?.year?.toString(),
+            media.meanScore?.let { "★ ${it / 10.0}" },
+            media.genres.take(3).joinToString(", ").ifEmpty { null }
+        ).joinToString("  ·  ")
+        val progress = media.userProgress ?: 0
+        big.watchButton.text = when {
+            media.anime != null && progress > 0 -> getString(R.string.spotlight_resume, progress + 1)
+            media.anime != null -> getString(R.string.watch)
+            else -> getString(R.string.read)
+        }
+        big.watchButton.setOnClickListener {
+            navBar.selectTabAt(1)
+            binding.mediaViewPager.post { binding.mediaViewPager.requestFocus() }
+        }
+    }
+
+    /**
+     * With a remote the header slides away while focus is on the tabs or a page, and comes back when
+     * focus returns to its buttons, so the page in use always has the screen.
+     */
+    private fun setupBigScreenFocus() {
+        val big = binding.big ?: return
+        binding.root.viewTreeObserver.addOnGlobalFocusChangeListener { _, focused ->
+            if (focused == null || compactPlayerActive) return@addOnGlobalFocusChangeListener
+            when {
+                focused.isInside(binding.mediaCollapsing) -> binding.mediaAppBar.setExpanded(true, true)
+                focused.isInside(binding.mediaBottomBarContainer) ||
+                    focused.isInside(binding.mediaViewPagerContainer) -> binding.mediaAppBar.setExpanded(false, true)
+            }
+        }
+        big.watchButton.post { big.watchButton.requestFocus() }
+    }
+
+    private fun View.isInside(parent: View): Boolean {
+        var view: View? = this
+        while (view != null) {
+            if (view === parent) return true
+            view = view.parent as? View
+        }
+        return false
     }
 
     private fun setupViewPagerAdapter(viewPager: androidx.viewpager2.widget.ViewPager2) {
@@ -712,7 +774,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (!::navBar.isInitialized) return
+        if (!::navBar.isInitialized || binding.bigScreen) return
         val rightMargin = if (resources.configuration.orientation ==
             Configuration.ORIENTATION_LANDSCAPE
         ) navBarHeight else 0
@@ -877,7 +939,9 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
             if (view !== binding.mediaCover) view.isInvisible = false
         }
         val screenW = resources.displayMetrics.widthPixels
-        playerView.updateLayoutParams { height = screenW * 9 / 16 }
+        // a full-width 16:9 player is taller than a TV or landscape tablet screen
+        val maxHeight = if (binding.bigScreen) resources.displayMetrics.heightPixels * 3 / 4 else Int.MAX_VALUE
+        playerView.updateLayoutParams { height = minOf(screenW * 9 / 16, maxHeight) }
         container.setPadding(0, statusBarHeight, 0, 0)
         listOf(
             binding.mediaBanner, binding.mediaBannerNoKen, binding.mediaCollapseContainer,
@@ -940,7 +1004,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
         playerView.setControllerVisibilityListener { visibility ->
             binding.compactPlayerClose?.isVisible = visibility == View.VISIBLE
         }
-        val customSub = playerView.findViewById<Xubtitle>(R.id.customSubtitleView)
+        val customSub = playerView.customSubtitleView
         val subMgr = PlayerSubtitleManager(this, playerView, customSub, model) {
             compactPlayerManager?.mpvView
         }
@@ -951,18 +1015,18 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
         compactDiscordManager = PlayerDiscordManager(this)
         observeCompactMpv(playerView)
 
-        playerView.findViewById<View>(R.id.exo_back)?.setOnClickListener {
+        playerView.controls.back.setOnClickListener {
             stopCompactPlayback()
         }
-        playerView.findViewById<View>(R.id.exo_screen)?.setOnClickListener {
+        playerView.controls.screen.setOnClickListener {
             expandCompactToFullscreen()
         }
-        playerView.findViewById<View>(R.id.exo_settings)?.setOnClickListener {
+        playerView.controls.settings.setOnClickListener {
             saveCompactPosition()
             compactPlayerManager?.pause()
             compactSettingsLauncher.launch(Intent(this, PlayerSettingsActivity::class.java))
         }
-        playerView.findViewById<View>(R.id.exo_source)?.setOnClickListener {
+        playerView.controls.source.setOnClickListener {
             val epKey = compactCurrentEpisodeKey ?: media.anime?.selectedEpisode ?: return@setOnClickListener
             media.selected?.server = null
             media.selected?.let { model.saveSelected(media.id, it) }
@@ -970,13 +1034,13 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
         }
         val compactSpeeds = floatArrayOf(1f, 1.25f, 1.5f, 1.75f, 2f)
         var speedIdx = 0
-        playerView.findViewById<View>(R.id.exo_playback_speed)?.setOnClickListener {
+        playerView.controls.playbackSpeed.setOnClickListener {
             speedIdx = (speedIdx + 1) % compactSpeeds.size
             val nextSpeed = compactSpeeds[speedIdx]
             compactPlayerManager?.setPlaybackSpeed(nextSpeed)
             snackString("${nextSpeed}x")
         }
-        playerView.findViewById<View>(R.id.exo_sub)?.setOnClickListener {
+        playerView.controls.sub.setOnClickListener {
             compactSubtitlesVisible = !compactSubtitlesVisible
             val mpv = compactPlayerManager?.mpvView
             if (compactSubtitlesVisible && mpv != null && mpv.currentSubtitleTrack.value == null) {
@@ -990,15 +1054,15 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
             snackString(if (compactSubtitlesVisible) "Subtitles ON" else "Subtitles OFF")
         }
         val seekStepMs = 10_000L
-        playerView.findViewById<View>(R.id.exo_fast_rewind_button)?.setOnClickListener {
+        playerView.controls.fastRewindButton.setOnClickListener {
             val mpv = compactPlayerManager?.mpvView ?: return@setOnClickListener
             mpv.seekTo((mpv.currentPosition.value - seekStepMs).coerceAtLeast(0L))
         }
-        playerView.findViewById<View>(R.id.exo_fast_forward_button)?.setOnClickListener {
+        playerView.controls.fastForwardButton.setOnClickListener {
             val mpv = compactPlayerManager?.mpvView ?: return@setOnClickListener
             mpv.seekTo(mpv.currentPosition.value + seekStepMs)
         }
-        playerView.findViewById<View>(R.id.exo_skip)?.setOnClickListener {
+        playerView.controls.skip.setOnClickListener {
             val skipSec = PrefManager.getVal<Int>(PrefName.SkipTime).coerceAtLeast(30)
             val mpv = compactPlayerManager?.mpvView ?: return@setOnClickListener
             mpv.seekTo(mpv.currentPosition.value + skipSec * 1000L)
@@ -1109,7 +1173,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
         )
         val epKey = compactCurrentEpisodeKey ?: ep.number
         val savedPos = PrefManager.getCustomVal("${media.id}_$epKey", 0L)
-        binding.compactPlayerView?.findViewById<android.widget.TextView>(R.id.exo_anime_title)?.text =
+        binding.compactPlayerView?.controls?.animeTitle?.text =
             "${media.userPreferredName} - Ep ${ep.number}"
 
         binding.compactPlayerView?.setSeekPreviewSource(ext.server)
@@ -1123,7 +1187,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
             subtitlesEnabled = allowSubs
         )
         subMgr.setupSubFormatting()
-        binding.compactPlayerView?.findViewById<Xubtitle>(R.id.customSubtitleView)?.let { customSub ->
+        binding.compactPlayerView?.customSubtitleView?.let { customSub ->
             subMgr.applySubtitleStyles(customSub)
         }
     }
@@ -1232,7 +1296,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
     ) :
         FragmentStateAdapter(fragmentManager, lifecycle) {
 
-        override fun getItemCount(): Int = if (PrefManager.getVal<Int>(PrefName.CommentsEnabled) == 1 && !PrefManager.getVal<Boolean>(PrefName.RescueMode)) 3 else 2
+        override fun getItemCount(): Int = if (commentsAvailable()) 3 else 2
 
         override fun createFragment(position: Int): Fragment = when (position) {
             0 -> MediaInfoFragment()
@@ -1243,7 +1307,7 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
             }
 
             2 -> { // Index 2
-                if (PrefManager.getVal<Int>(PrefName.CommentsEnabled) == 1 && !PrefManager.getVal<Boolean>(PrefName.RescueMode)) {
+                if (commentsAvailable()) {
                     val fragment = CommentsFragment()
                     val bundle = Bundle()
                     bundle.putInt("mediaId", media.id)
@@ -1267,13 +1331,23 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
     private var mMaxScrollSize = 0
     private var screenWidth: Float = 0f
 
+    /**
+     * Whether the header is fully open. On big screens the source list's pull-to-refresh waits for
+     * this, so dragging down first opens the header instead of reloading the episodes.
+     */
+    var headerOpen by androidx.compose.runtime.mutableStateOf(true)
+        private set
+
+    /** Tablet and TV layout, where a pull first opens the header (see [openHeader]). */
+    val bigScreen get() = ::binding.isInitialized && binding.bigScreen
+
+    fun openHeader() = binding.mediaAppBar.setExpanded(true, true)
+
     override fun onOffsetChanged(appBar: AppBarLayout, i: Int) {
         if (!::binding.isInitialized) return
+        headerOpen = i == 0
         if (compactPlayerActive) {
-            binding.mediaCover.isVisible = false
-            binding.mediaBanner.isVisible = false
-            binding.mediaBannerNoKen.isVisible = false
-            binding.mediaTrailerControls.isVisible = false
+            hideHeaderForCompactPlayer()
             return
         }
         if (mMaxScrollSize == 0) mMaxScrollSize = appBar.totalScrollRange
@@ -1285,35 +1359,42 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
         }
         val animSpeed: Float = PrefManager.getVal(PrefName.AnimationSpeed)
         val duration = (200 * animSpeed).toLong()
-        if (percentage >= percent && !isCollapsed) {
-            isCollapsed = true
-            showTrailerOverlayInterface()
-            ObjectAnimator.ofFloat(binding.mediaTitle, "translationX", 0f).setDuration(duration)
-                .start()
-            ObjectAnimator.ofFloat(binding.mediaAccessContainer, "translationX", screenWidth)
-                .setDuration(duration).start()
-            ObjectAnimator.ofFloat(binding.mediaCover, "translationX", screenWidth)
-                .setDuration(duration).start()
-            ObjectAnimator.ofFloat(binding.mediaCollapseContainer, "translationX", screenWidth)
-                .setDuration(duration).start()
-            binding.mediaBanner.pause()
+        if (percentage >= percent && !isCollapsed) collapseHeader(duration)
+        if (percentage <= percent && isCollapsed) expandHeader(duration)
+        updateScrolledToTop(percentage)
+    }
+
+    private fun hideHeaderForCompactPlayer() {
+        binding.mediaCover.isVisible = false
+        binding.mediaBanner.isVisible = false
+        binding.mediaBannerNoKen.isVisible = false
+        binding.mediaTrailerControls.isVisible = false
+    }
+
+    private fun collapseHeader(duration: Long) {
+        isCollapsed = true
+        showTrailerOverlayInterface()
+        slideHeader(titleX = 0f, contentX = screenWidth, duration = duration)
+        binding.mediaBanner.pause()
+    }
+
+    private fun expandHeader(duration: Long) {
+        isCollapsed = false
+        setInterfaceTimeout()
+        slideHeader(titleX = -screenWidth, contentX = 0f, duration = duration)
+        if (PrefManager.getVal(PrefName.BannerAnimations)) binding.mediaBanner.resume()
+    }
+
+    /** Slides the collapsed title to [titleX] and the cover, access and collapse rows to [contentX]. */
+    private fun slideHeader(titleX: Float, contentX: Float, duration: Long) {
+        ObjectAnimator.ofFloat(binding.mediaTitle, "translationX", titleX).setDuration(duration).start()
+        listOf(binding.mediaAccessContainer, binding.mediaCover, binding.mediaCollapseContainer).forEach {
+            ObjectAnimator.ofFloat(it, "translationX", contentX).setDuration(duration).start()
         }
-        if (percentage <= percent && isCollapsed) {
-            isCollapsed = false
-            setInterfaceTimeout()
-            ObjectAnimator.ofFloat(binding.mediaTitle, "translationX", -screenWidth)
-                .setDuration(duration).start()
-            ObjectAnimator.ofFloat(binding.mediaAccessContainer, "translationX", 0f)
-                .setDuration(duration).start()
-            ObjectAnimator.ofFloat(binding.mediaCover, "translationX", 0f).setDuration(duration)
-                .start()
-            ObjectAnimator.ofFloat(binding.mediaCollapseContainer, "translationX", 0f)
-                .setDuration(duration).start()
-            if (PrefManager.getVal(PrefName.BannerAnimations)) binding.mediaBanner.resume()
-        }
-        if (percentage == 1 && model.scrolledToTop.value != false) model.scrolledToTop.postValue(
-            false
-        )
+    }
+
+    private fun updateScrolledToTop(percentage: Int) {
+        if (percentage == 1 && model.scrolledToTop.value != false) model.scrolledToTop.postValue(false)
         if (percentage == 0 && model.scrolledToTop.value != true) model.scrolledToTop.postValue(true)
     }
 
@@ -1426,3 +1507,10 @@ class MediaDetailsActivity : AppCompatActivity(), AppBarLayout.OnOffsetChangedLi
     }
 }
 
+
+/**
+ * Comments live on Dantotsu's comment server, which signs in with AniList and keys threads by
+ * AniList id, so the Comments page shows only while AniList is the active service.
+ */
+fun commentsAvailable(): Boolean =
+    PrefManager.getVal<Int>(PrefName.CommentsEnabled) == 1 && MediaServiceType.anilistFeatures()

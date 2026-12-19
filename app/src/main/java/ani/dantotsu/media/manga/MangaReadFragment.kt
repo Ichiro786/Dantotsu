@@ -1,5 +1,6 @@
 package ani.dantotsu.media.manga
 
+import eu.kanade.tachiyomi.source.legacyLang
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
@@ -192,6 +193,11 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
         }
         binding.mediaSourceRecycler.layoutManager = gridLayoutManager
         return gridLayoutManager
+    }
+
+    /** Reloads the list as a pull to refresh would, with its spinner. */
+    internal fun refreshList() {
+        _binding?.refresh()
     }
 
     private fun setupSwipeRefresh() {
@@ -571,7 +577,7 @@ open class MangaReadFragment : Fragment(), ScanlatorSelectionListener {
             var selectedSetting = allSettings[0]
             if (allSettings.size > 1) {
                 val names =
-                    allSettings.map { LanguageMapper.getLanguageName(it.lang) }.toTypedArray()
+                    allSettings.map { LanguageMapper.getLanguageName(it.legacyLang) }.toTypedArray()
                 requireContext().customAlertDialog().apply {
                     setTitle("Select a Source")
                     singleChoiceItems(names) { which ->

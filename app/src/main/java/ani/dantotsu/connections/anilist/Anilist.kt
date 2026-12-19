@@ -295,14 +295,10 @@ object Anilist {
     )
 
     fun loginIntent(context: Context) {
-        val clientID = 14959
         try {
-            CustomTabsIntent.Builder().build().launchUrl(
-                context,
-                "https://anilist.co/api/v2/oauth/authorize?client_id=$clientID&response_type=token".toUri()
-            )
+            CustomTabsIntent.Builder().build().launchUrl(context, AnilistTokenLogin.AUTHORIZE_URL.toUri())
         } catch (_: ActivityNotFoundException) {
-            openLinkInBrowser("https://anilist.co/api/v2/oauth/authorize?client_id=$clientID&response_type=token")
+            openLinkInBrowser(AnilistTokenLogin.AUTHORIZE_URL)
         }
     }
 
@@ -392,6 +388,7 @@ object Anilist {
         query.invalidateHomePageCache()
         query.invalidateUserStatusCache()
         query.invalidateBannerCache()
+        ProfileCache.clear()
         rateLimiter.reset()
     }
 

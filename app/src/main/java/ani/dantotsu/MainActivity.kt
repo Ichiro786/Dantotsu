@@ -66,7 +66,16 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.viewpager2.widget.ViewPager2
+import ani.dantotsu.ui.adaptive.LocalScreenLayout
+import ani.dantotsu.ui.adaptive.ScreenLayout
+import ani.dantotsu.ui.adaptive.screenLayout
+import ani.dantotsu.ui.components.NavRail
+import ani.dantotsu.ui.components.RailState
+import ani.dantotsu.ui.components.RailTab
 import ani.dantotsu.ui.components.createFloatingBottomBar
+import ani.dantotsu.ui.components.railContentStart
+import ani.dantotsu.home.openPageSearch
+import ani.dantotsu.ui.tv.RailFocus
 import ani.dantotsu.ui.theme.DantotsuTheme
 import ani.dantotsu.ui.tv.keepFocusOnCurrentPage
 import ani.dantotsu.ui.tv.FloatingBarFocus
@@ -78,6 +87,7 @@ import ani.dantotsu.home.HomeFragment
 import ani.dantotsu.home.LoginFragment
 import ani.dantotsu.home.MangaFragment
 import ani.dantotsu.home.NoInternet
+import ani.dantotsu.home.SearchBottomSheet
 import ani.dantotsu.media.MediaDetailsActivity
 import ani.dantotsu.media.SearchActivity
 import ani.dantotsu.settings.DownloadQueueActivity
@@ -89,6 +99,7 @@ import ani.dantotsu.profile.activity.FeedActivity
 import ani.dantotsu.profile.notification.NotificationActivity
 import ani.dantotsu.settings.AddRepositoryBottomSheet
 import ani.dantotsu.settings.ExtensionsActivity
+import ani.dantotsu.settings.SettingsDialogFragment
 import ani.dantotsu.settings.saving.PrefManager
 import ani.dantotsu.settings.saving.PrefManager.asLiveBool
 import ani.dantotsu.settings.saving.PrefName
@@ -123,6 +134,7 @@ class MainActivity : AppCompatActivity() {
     private var load = false
     private var tabsStale = false
     private var suppressTabSelection = false
+    private val layout by lazy { screenLayout() }
 
 
     @kotlin.OptIn(DelicateCoroutinesApi::class)
@@ -296,6 +308,7 @@ class MainActivity : AppCompatActivity() {
                 newIndex: Int,
                 newTab: BottomNavBar.Tab
             ) {
+                binding.selectedTab = newIndex
                 if (suppressTabSelection) return
                 navbar.animate().translationZ(12f).setDuration(200).start()
                 selectedOption = newIndex
@@ -309,6 +322,7 @@ class MainActivity : AppCompatActivity() {
         val isMangaBaka = MediaServiceType.current() == MediaServiceType.MANGABAKA
         if (navbar.tag == isMangaBaka && navbar.tabCount == 3) {
             navbar.selectTabAt(selectIndex.coerceIn(0, 2), false)
+            binding.selectedTab = selectIndex.coerceIn(0, 2)
             return
         }
         suppressTabSelection = true
@@ -316,29 +330,37 @@ class MainActivity : AppCompatActivity() {
             while (navbar.tabCount > 0) {
                 navbar.removeTabAt(0)
             }
-            if (isMangaBaka) {
-                navbar.addTabs(
-                    listOf(
-                        navbar.createTab(R.drawable.ic_round_import_contacts_24, R.string.manga, R.id.manga),
-                        navbar.createTab(R.drawable.ic_round_home_24, R.string.home, R.id.home),
-                        navbar.createTab(R.drawable.ic_round_menu_book_24, R.string.novel, R.id.anime)
-                    )
-                )
-            } else {
-                navbar.addTabs(
-                    listOf(
-                        navbar.createTab(R.drawable.ic_round_movie_filter_24, R.string.anime, R.id.anime),
-                        navbar.createTab(R.drawable.ic_round_home_24, R.string.home, R.id.home),
-                        navbar.createTab(R.drawable.ic_round_import_contacts_24, R.string.manga, R.id.manga)
-                    )
-                )
-            }
+            val tabs = mainTabs(isMangaBaka)
+            tabIds = tabs.map { it.second }
+            navbar.addTabs(tabs.map { (tab, id) -> navbar.createTab(tab.icon, tab.label, id) })
+            binding.tabs = tabs.map { it.first }
             navbar.tag = isMangaBaka
             navbar.selectTabAt(selectIndex.coerceIn(0, 2), false)
+            binding.selectedTab = selectIndex.coerceIn(0, 2)
         } finally {
             suppressTabSelection = false
         }
         attachNavbarTabListener(navbar, binding.viewpager)
+    }
+
+    private var tabIds: List<Int> = emptyList()
+
+    /** The open tab's id, so the side menu's Search and profile act for that page. */
+    private val currentTabId get() = tabIds.getOrNull(binding.selectedTab) ?: R.id.home
+
+    /** The three tabs of the main screen, shared by the bottom bar and the side menu. */
+    private fun mainTabs(isMangaBaka: Boolean): List<Pair<RailTab, Int>> = if (isMangaBaka) {
+        listOf(
+            RailTab(R.drawable.ic_round_import_contacts_24, R.string.manga) to R.id.manga,
+            RailTab(R.drawable.ic_round_home_24, R.string.home) to R.id.home,
+            RailTab(R.drawable.ic_round_menu_book_24, R.string.novel) to R.id.anime,
+        )
+    } else {
+        listOf(
+            RailTab(R.drawable.ic_round_movie_filter_24, R.string.anime) to R.id.anime,
+            RailTab(R.drawable.ic_round_home_24, R.string.home) to R.id.home,
+            RailTab(R.drawable.ic_round_import_contacts_24, R.string.manga) to R.id.manga,
+        )
     }
 
     private fun setupBottomNavBar(fragment: String?) {
@@ -368,7 +390,7 @@ class MainActivity : AppCompatActivity() {
                 mainViewPager.setCurrentItem(selectedOption, false)
             }
             binding.navbarBottomPx = navBarHeight
-            barFocus.takeBack()
+            if (layout.isBigScreen) railFocus.takeBack(binding.root) else barFocus.takeBack()
         }
     }
 
@@ -377,10 +399,7 @@ class MainActivity : AppCompatActivity() {
         val shortcutAction = extras.getString("shortcut_action")
         if (shortcutAction != null) {
             intent.removeExtra("shortcut_action")
-            when (shortcutAction) {
-                "search" -> startActivity(Intent(this, SearchActivity::class.java))
-                "downloads" -> startActivity(Intent(this, DownloadQueueActivity::class.java))
-            }
+            launchShortcutAction(shortcutAction)
         }
         val fragmentToLoad = extras.getString("FRAGMENT_TO_LOAD")
         val mediaId = extras.getInt("mediaId", -1)
@@ -446,6 +465,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * The title a notification or link names by id. A positive id is AniList's (or MAL's); a
+     * negative one is a Comick or MangaBaka title's own id, as subscriptions and downloads of those
+     * carry, and is opened from that service.
+     */
+    private suspend fun mediaById(id: Int, isMAL: Boolean, mediaType: String?): ani.dantotsu.media.Media? {
+        if (id > 0) return Anilist.query.getMedia(id, isMAL, mediaType)
+        val hid = PrefManager.getNullableCustomVal(
+            ani.dantotsu.connections.comick.ComickQueries.hidKey(id), null, String::class.java
+        )
+        if (!hid.isNullOrBlank()) {
+            val anime = ani.dantotsu.connections.comick.ComickQueries.ANIME
+            val manga = ani.dantotsu.connections.comick.ComickQueries.MANGA
+            val first = if (mediaType.equals("ANIME", true)) anime else manga
+            return ani.dantotsu.connections.comick.Comick.query.titleBySlug(hid, first)
+                ?: ani.dantotsu.connections.comick.Comick.query.titleBySlug(hid, if (first == anime) manga else anime)
+        }
+        val stub = ani.dantotsu.media.Media(
+            id = id, origin = ani.dantotsu.connections.MediaServiceType.MANGABAKA.id,
+            name = null, nameRomaji = "", userPreferredName = "", isAdult = false,
+            manga = ani.dantotsu.media.manga.Manga(),
+        )
+        // MangaBaka hands back the same object when it has no such series.
+        return ani.dantotsu.connections.mangabaka.MangaBaka.query.mediaDetails(stub).takeIf { it !== stub }
+    }
+
     private suspend fun processIntentMedia(model: AnilistHomeViewModel) {
         val id = intent.extras?.getInt("mediaId", 0)?.takeIf { it != 0 }
             ?: intent.extras?.getInt("media", 0) ?: 0
@@ -453,9 +498,7 @@ class MainActivity : AppCompatActivity() {
         val cont = intent.extras?.getBoolean("continue") ?: false
         val mediaType = intent.extras?.getString("mediaType")
         if (id != 0) {
-            val media = withContext(Dispatchers.IO) {
-                Anilist.query.getMedia(id, isMAL, mediaType)
-            }
+            val media = withContext(Dispatchers.IO) { mediaById(id, isMAL, mediaType) }
             if (media != null) {
                 media.cameFromContinue = cont
                 startActivity(
@@ -527,10 +570,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         binding.composeHost.setContent {
             DantotsuTheme {
-                MainContent(binding) {
-                    ani.dantotsu.connections.MediaServiceType.select(ani.dantotsu.connections.MediaServiceType.ANILIST)
-                    serviceChanged()
-                }
+                MainContent(binding, mainActions())
             }
         }
 
@@ -555,11 +595,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val barFocus by lazy { FloatingBarFocus(this, binding.navbar, { selectedOption }) { binding.viewpager } }
+    private val railFocus by lazy { RailFocus(this, binding.rail) { binding.viewpager } }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val used = super.dispatchKeyEvent(event)
-        return if (::binding.isInitialized) barFocus.dispatch(event, used) else used
+        return when {
+            !::binding.isInitialized -> used
+            layout.isBigScreen -> railFocus.dispatch(event, used)
+            else -> barFocus.dispatch(event, used)
+        }
     }
+
+    private fun mainActions() = MainActions(
+        onRescue = {
+            MediaServiceType.select(MediaServiceType.ANILIST)
+            serviceChanged()
+        },
+        // the big-screen pages have no header of their own, so the menu opens the open page's search and settings
+        onSearch = {
+            when (currentTabId) {
+                R.id.anime -> openPageSearch(this, isAnime = true)
+                R.id.manga -> openPageSearch(this, isAnime = false)
+                else -> SearchBottomSheet.newInstance().show(supportFragmentManager, "search")
+            }
+        },
+        onProfile = {
+            val page = when (currentTabId) {
+                R.id.anime -> SettingsDialogFragment.Companion.PageType.ANIME
+                R.id.manga -> SettingsDialogFragment.Companion.PageType.MANGA
+                else -> SettingsDialogFragment.Companion.PageType.HOME
+            }
+            SettingsDialogFragment.newInstance(page).show(supportFragmentManager, "dialog")
+        },
+        onSelectTab = { index ->
+            binding.navbar.selectTabAt(index)
+            // on a TV, choosing a section closes the menu and goes to it
+            if (layout == ScreenLayout.TV) binding.viewpager.post { railFocus.focusPage() }
+        },
+    )
 
     override fun onRestart() {
         super.onRestart()
@@ -808,14 +881,19 @@ class MainActivity : AppCompatActivity() {
         handleMediaOrProfileExtra(extras)
     }
 
+    private fun launchShortcutAction(action: String) {
+        when (action) {
+            "search" -> startActivity(Intent(this, SearchActivity::class.java))
+            "downloads" -> startActivity(Intent(this, DownloadQueueActivity::class.java))
+            "remote" -> startActivity(Intent(this, ani.dantotsu.connections.remote.PhoneRemoteActivity::class.java))
+        }
+    }
+
     private fun handleShortcutExtras(targetIntent: Intent, extras: android.os.Bundle) {
         val shortcutAction = extras.getString("shortcut_action")
         if (shortcutAction != null) {
             targetIntent.removeExtra("shortcut_action")
-            when (shortcutAction) {
-                "search" -> startActivity(Intent(this, SearchActivity::class.java))
-                "downloads" -> startActivity(Intent(this, DownloadQueueActivity::class.java))
-            }
+            launchShortcutAction(shortcutAction)
         }
         val shortcutTab = extras.getInt("shortcut_tab", -1).takeIf { it != -1 }
             ?: extras.getString("shortcut_tab")?.toIntOrNull()
@@ -869,12 +947,12 @@ class MainActivity : AppCompatActivity() {
     private fun handleMediaOrProfileExtra(extras: android.os.Bundle) {
         val id = extras.getInt("mediaId", 0).takeIf { it != 0 }
             ?: extras.getInt("media", 0)
-        if (id > 0) {
+        if (id != 0) {
             val isMAL = extras.getBoolean("mal", false)
             val cont = extras.getBoolean("continue", false)
             val mediaType = extras.getString("mediaType")
             scope.launch(Dispatchers.IO) {
-                val media = Anilist.query.getMedia(id, isMAL, mediaType)
+                val media = mediaById(id, isMAL, mediaType)
                 if (media != null) {
                     media.cameFromContinue = cont
                     startActivity(
@@ -929,6 +1007,11 @@ internal class MainViews(context: android.content.Context) {
     var topMarginPx by mutableIntStateOf(0)
     var navbarBottomPx by mutableIntStateOf(0)
 
+    // the side menu that stands in for the bottom bar on tablets and TVs
+    val rail = RailState()
+    var tabs by mutableStateOf(emptyList<RailTab>())
+    var selectedTab by mutableIntStateOf(0)
+
     init {
         root.addView(
             composeHost,
@@ -937,34 +1020,71 @@ internal class MainViews(context: android.content.Context) {
     }
 }
 
+/** What the main screen's own controls do, so the layouts don't each need the activity. */
+internal class MainActions(
+    val onRescue: () -> Unit,
+    val onSearch: () -> Unit,
+    val onProfile: () -> Unit,
+    val onSelectTab: (Int) -> Unit,
+)
+
 @androidx.compose.runtime.Composable
-private fun MainContent(views: MainViews, onRescueClick: () -> Unit) {
-    val density = LocalDensity.current
+private fun MainContent(views: MainViews, actions: MainActions) {
+    val layout = LocalScreenLayout.current
+    // the badges sit beside the side menu, not on it
+    val badgeShift = if (layout.isBigScreen) railContentStart(layout) else 0.dp
     Box(Modifier.fillMaxSize()) {
         if (views.loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
+        if (layout.isBigScreen) BigScreenFrame(views, layout, actions) else PhoneFrame(views)
+        val top = with(LocalDensity.current) { views.topMarginPx.toDp() }
+        OverlayBadge(
+            visible = views.incognitoVisible, start = badgeShift + views.incognitoStartDp.dp, top = top,
+            container = colorResource(R.color.bg_opp), content = colorResource(R.color.bg),
+            icon = R.drawable.ic_incognito_24, onClick = null,
+        )
+        OverlayBadge(
+            visible = views.rescueVisible, start = badgeShift + views.rescueStartDp.dp, top = top,
+            container = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer,
+            content = androidx.compose.material3.MaterialTheme.colorScheme.onPrimaryContainer,
+            icon = R.drawable.ic_myanimelist, onClick = actions.onRescue,
+        )
+    }
+}
+
+/** The phone layout: the pages with the bottom bar floating over them. */
+@androidx.compose.runtime.Composable
+private fun PhoneFrame(views: MainViews) {
+    val density = LocalDensity.current
+    Box(Modifier.fillMaxSize()) {
+        // the pager lives inside backdropSource (frosted pill blur source), so host that, not the pager
         AndroidView({ views.backdropSource }, Modifier.fillMaxSize())
         AndroidView(
             { views.navbarContainer },
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = with(density) { views.navbarBottomPx.toDp() }),
         )
-        val top = with(density) { views.topMarginPx.toDp() }
-        OverlayBadge(
-            visible = views.incognitoVisible, startDp = views.incognitoStartDp, top = top,
-            container = colorResource(R.color.bg_opp), content = colorResource(R.color.bg),
-            icon = R.drawable.ic_incognito_24, onClick = null,
-        )
-        OverlayBadge(
-            visible = views.rescueVisible, startDp = views.rescueStartDp, top = top,
-            container = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer,
-            content = androidx.compose.material3.MaterialTheme.colorScheme.onPrimaryContainer,
-            icon = R.drawable.ic_myanimelist, onClick = onRescueClick,
+    }
+}
+
+/** Tablets and TVs: the pages beside the side menu. */
+@androidx.compose.runtime.Composable
+private fun BigScreenFrame(views: MainViews, layout: ScreenLayout, actions: MainActions) {
+    Box(Modifier.fillMaxSize()) {
+        AndroidView({ views.backdropSource }, Modifier.fillMaxSize().padding(start = railContentStart(layout)))
+        NavRail(
+            state = views.rail,
+            tabs = views.tabs,
+            selected = views.selectedTab,
+            layout = layout,
+            onSelect = actions.onSelectTab,
+            onSearch = actions.onSearch,
+            onProfile = actions.onProfile,
         )
     }
 }
 
 @androidx.compose.runtime.Composable
 private fun OverlayBadge(
-    visible: Boolean, startDp: Int, top: androidx.compose.ui.unit.Dp,
+    visible: Boolean, start: androidx.compose.ui.unit.Dp, top: androidx.compose.ui.unit.Dp,
     container: Color, content: Color, icon: Int, onClick: (() -> Unit)?,
 ) {
     Box(Modifier.fillMaxSize()) {
@@ -972,7 +1092,7 @@ private fun OverlayBadge(
             visible = visible,
             enter = slideInVertically(tween(200)) { -it * 2 },
             exit = slideOutVertically(tween(200)) { -it * 2 },
-            modifier = Modifier.align(Alignment.TopStart).padding(start = startDp.dp, top = top + 0.dp),
+            modifier = Modifier.align(Alignment.TopStart).padding(start = start, top = top + 0.dp),
         ) {
             Box(
                 Modifier.size(30.dp).clip(CircleShape).background(container)

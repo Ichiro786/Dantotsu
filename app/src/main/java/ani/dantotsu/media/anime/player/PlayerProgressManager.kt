@@ -20,20 +20,18 @@ import ani.dantotsu.util.customAlertDialog
 import ani.dantotsu.widgets.continue_widget.ContinueWidget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class PlayerProgressManager(
     private val activity: AppCompatActivity,
     private val model: MediaDetailsViewModel,
     private val getPlayer: () -> MpvVideoView?,
-    private val isPlayerInitialized: () -> Boolean
+    private val isPlayerInitialized: () -> Boolean,
+    /** The server name and video playing now, to preload the same stream of the next episode. */
+    private val currentStream: () -> Pair<String?, ani.dantotsu.parsers.Video?> = { null to null },
 ) {
 
     private val handler = Handler(Looper.getMainLooper())
     private var preloading = false
-
-    /** Called on the main thread once the next episode's servers have been prefetched. */
-    var onNextEpisodePrefetched: ((Episode) -> Unit)? = null
     private var lastSubscriptionPromptEpisode: String? = null
     private var isTrackingProgress = false
     private var isProgressSavedForCurrentEpisode = false
@@ -104,15 +102,16 @@ class PlayerProgressManager(
                     val nextKey = episodeArr.getOrNull(currentEpisodeIndex + i) ?: return@nextEpisode
                     val ep = episodes[nextKey] ?: return@nextEpisode
                     val selected = m.selected ?: return@nextEpisode
+                    val (server, video) = currentStream()
+                    val durationSec = duration / 1000.0
                     activity.lifecycleScope.launch(Dispatchers.IO) {
                         if (selected.server != null) {
                             model.loadEpisodeSingleVideo(ep, selected, false)
                         } else {
                             model.loadEpisodeVideos(ep, selected.sourceIndex, false)
                         }
-                        withContext(Dispatchers.Main) {
-                            if (!ep.extractors.isNullOrEmpty()) onNextEpisodePrefetched?.invoke(ep)
-                        }
+                        // the links are in, now the first minute of the video itself
+                        NextEpisodePreloader.preload(activity, ep, server, video, durationSec)
                     }
                 }
             }

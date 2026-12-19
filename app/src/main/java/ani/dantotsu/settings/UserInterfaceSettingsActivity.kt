@@ -19,6 +19,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -49,8 +52,10 @@ import ani.dantotsu.restartApp
 import ani.dantotsu.settings.rows.Kind
 import ani.dantotsu.settings.rows.Row
 import ani.dantotsu.settings.rows.Section
+import ani.dantotsu.settings.rows.Segment
 import ani.dantotsu.settings.rows.SettingsScreen
 import ani.dantotsu.settings.rows.actionRow
+import ani.dantotsu.settings.rows.segmentedRow
 import ani.dantotsu.settings.rows.sliderRow
 import ani.dantotsu.settings.rows.switchRow
 import ani.dantotsu.settings.saving.PrefManager
@@ -76,6 +81,8 @@ private fun InterfaceSettingsPage(activity: AppCompatActivity) {
     ) {
         val restart = { _: Boolean -> activity.restartApp() }
         SectionTitle(stringResource(R.string.app))
+        LayoutModeChoice(activity)
+        Spacer(Modifier.height(8.dp))
         Toggle(PrefName.ImmersiveMode, R.string.immersive_mode, R.drawable.ic_round_fullscreen_24, restart)
         Spacer(Modifier.height(8.dp))
         var hideDot by remember { mutableStateOf(!PrefManager.getVal<Boolean>(PrefName.ShowNotificationRedDot)) }
@@ -128,6 +135,43 @@ private fun InterfaceSettingsPage(activity: AppCompatActivity) {
     }
 }
 
+/**
+ * The layout is read once when a screen opens, so the home screen under Settings would keep the old one.
+ * Start the app again from its home screen instead of reopening only this page.
+ */
+private fun relaunchForLayout(activity: AppCompatActivity) {
+    val launch = activity.packageManager.getLaunchIntentForPackage(activity.packageName) ?: return activity.restartApp()
+    activity.startActivity(android.content.Intent.makeRestartActivityTask(launch.component))
+    activity.finishAffinity()
+}
+
+/** Auto / Phone / Tablet / TV: a tablet can go back to the phone layouts. The app restarts to apply it. */
+@Composable
+private fun LayoutModeChoice(activity: AppCompatActivity) {
+    val options = listOf(R.string.layout_mode_auto, R.string.layout_mode_phone, R.string.layout_mode_tablet, R.string.layout_mode_tv)
+    var selected by remember { mutableStateOf(PrefManager.getVal<Int>(PrefName.LayoutMode)) }
+    IconLabel(stringResource(R.string.layout_mode), R.drawable.ic_round_view_list_24)
+    SingleChoiceSegmentedButtonRow(
+        Modifier.fillMaxWidth().padding(start = 32.dp, end = 32.dp, top = 8.dp),
+    ) {
+        options.forEachIndexed { i, label ->
+            SegmentedButton(
+                selected = i == selected,
+                onClick = {
+                    if (i != selected) {
+                        selected = i
+                        PrefManager.setVal(PrefName.LayoutMode, i)
+                        relaunchForLayout(activity)
+                    }
+                },
+                shape = SegmentedButtonDefaults.itemShape(i, options.size),
+                icon = { SegmentedButtonDefaults.Icon(i == selected) },
+                label = { Text(stringResource(label), maxLines = 1) },
+            )
+        }
+    }
+}
+
 @Composable
 private fun Toggle(key: PrefName, title: Int, icon: Int, onChange: (Boolean) -> Unit = {}) {
     var checked by remember { mutableStateOf(PrefManager.getVal<Boolean>(key)) }
@@ -167,6 +211,14 @@ object UserInterfaceScreen : SettingsScreen("interface", R.string.ui_settings, R
 
     override fun sections() = listOf(
         Section(R.string.app, listOf(
+            segmentedRow(PrefName.LayoutMode, R.string.layout_mode, R.drawable.ic_round_view_list_24,
+                options = listOf(
+                    Segment(null, R.string.layout_mode_auto),
+                    Segment(null, R.string.layout_mode_phone),
+                    Segment(null, R.string.layout_mode_tablet),
+                    Segment(null, R.string.layout_mode_tv),
+                ),
+                onChange = { host, _ -> relaunchForLayout(host.activity) }),
             switchRow(PrefName.ImmersiveMode, R.string.immersive_mode, R.string.immersive_mode_info,
                 R.drawable.ic_round_fullscreen_24, onChange = { host, _ -> host.activity.restartApp() }),
             Row(
@@ -218,34 +270,15 @@ object UserInterfaceScreen : SettingsScreen("interface", R.string.ui_settings, R
         )),
     )
 
-    /** Pick which home sections show, and drag them into order. */
-    fun showHomeLayoutDialog(activity: AppCompatActivity) {
-        val service = ani.dantotsu.connections.MediaServiceType.current()
+    /** The show/hide and order sheet for [service]'s home sections, only those it can fill. */
+    fun showHomeLayoutDialog(
+        activity: AppCompatActivity,
+        service: ani.dantotsu.connections.MediaServiceType = ani.dantotsu.connections.MediaServiceType.current(),
+    ) {
         val hasFixed = HomeLayoutPrefs.hasFixedFirst(service)
-        val currentVisibility = HomeLayoutPrefs.show(service).toMutableList()
-        var currentOrder = HomeLayoutPrefs.order(service).toMutableList()
         val views = activity.resources.getStringArray(R.array.home_layouts)
-        val fixedIndex = HomeLayoutPrefs.SOCIAL
-
-        if (currentVisibility.size < views.size) {
-            repeat(views.size - currentVisibility.size) { currentVisibility.add(true) }
-        } else if (currentVisibility.size > views.size) {
-            currentVisibility.subList(views.size, currentVisibility.size).clear()
-        }
-
-        val supportedSections = HomeLayoutPrefs.supported(service)
-        val reorderable = views.indices.filter { it in supportedSections && !(hasFixed && it == fixedIndex) }
-        if (currentOrder.isEmpty()) {
-            currentOrder = reorderable.toMutableList()
-        } else {
-            val sanitizedOrder = currentOrder.filter { it in reorderable }.distinct().toMutableList()
-            val missing = reorderable.filterNot { it in sanitizedOrder }
-            sanitizedOrder.addAll(missing)
-            currentOrder = sanitizedOrder
-        }
-
-        val displayList = if (hasFixed) mutableListOf(fixedIndex) else mutableListOf()
-        displayList.addAll(currentOrder.filter { it != fixedIndex || !hasFixed })
+        val currentVisibility = homeVisibility(service, views.size)
+        val displayList = homeDisplayOrder(service, views.size, hasFixed)
 
         val recyclerView = RecyclerView(activity).apply {
             layoutManager = LinearLayoutManager(activity)
@@ -254,51 +287,90 @@ object UserInterfaceScreen : SettingsScreen("interface", R.string.ui_settings, R
         }
         val adapter = HomeLayoutAdapter(displayList, views, currentVisibility, hasFixed)
         recyclerView.adapter = adapter
-
-        val itemTouchHelper = ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
-            ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0
-        ) {
-            override fun onMove(
-                recyclerView: RecyclerView,
-                viewHolder: RecyclerView.ViewHolder,
-                target: RecyclerView.ViewHolder
-            ): Boolean {
-                val fromPos = viewHolder.bindingAdapterPosition
-                val toPos = target.bindingAdapterPosition
-
-                if (hasFixed && (fromPos == 0 || toPos == 0)) return false
-
-                val item = displayList.removeAt(fromPos)
-                displayList.add(toPos, item)
-                adapter.notifyItemMoved(fromPos, toPos)
-                return true
-            }
-
-            override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
-
-            override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
-                super.clearView(recyclerView, viewHolder)
-                viewHolder.itemView.elevation = 0f
-            }
-
-            override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
-                super.onSelectedChanged(viewHolder, actionState)
-                if (actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
-                    viewHolder?.itemView?.elevation = 8f
-                }
-            }
-        })
-        itemTouchHelper.attachToRecyclerView(recyclerView)
+        ItemTouchHelper(HomeLayoutDragCallback(displayList, adapter, hasFixed)).attachToRecyclerView(recyclerView)
 
         activity.customAlertDialog().apply {
             setTitle(activity.getString(R.string.home_layout_show) + " (" + service.name + ")")
             setCustomView(recyclerView)
             setPosButton(R.string.ok) {
                 HomeLayoutPrefs.save(service, currentVisibility, displayList.drop(if (hasFixed) 1 else 0))
-                activity.restartApp()
+                // Another service's layout applies when it is next switched to.
+                if (service == ani.dantotsu.connections.MediaServiceType.current()) activity.restartApp()
             }
             setNegButton(R.string.cancel, null)
             show()
+        }
+    }
+
+    /** The saved show/hide flags, one per section: new sections show, flags for removed ones go. */
+    private fun homeVisibility(service: ani.dantotsu.connections.MediaServiceType, count: Int): MutableList<Boolean> {
+        val visibility = HomeLayoutPrefs.show(service).toMutableList()
+        if (visibility.size < count) {
+            repeat(count - visibility.size) { visibility.add(true) }
+        } else if (visibility.size > count) {
+            visibility.subList(count, visibility.size).clear()
+        }
+        return visibility
+    }
+
+    /**
+     * The sections in their saved order, only those [service] can fill, with any new ones at the
+     * end. A fixed first section leads the list and is never moved.
+     */
+    private fun homeDisplayOrder(
+        service: ani.dantotsu.connections.MediaServiceType,
+        count: Int,
+        hasFixed: Boolean,
+    ): MutableList<Int> {
+        val fixedIndex = HomeLayoutPrefs.SOCIAL
+        val supportedSections = HomeLayoutPrefs.supported(service)
+        val reorderable = (0 until count).filter { it in supportedSections && !(hasFixed && it == fixedIndex) }
+        val saved = HomeLayoutPrefs.order(service)
+        val order = if (saved.isEmpty()) {
+            reorderable
+        } else {
+            val sanitized = saved.filter { it in reorderable }.distinct()
+            sanitized + reorderable.filterNot { it in sanitized }
+        }
+        val displayList = if (hasFixed) mutableListOf(fixedIndex) else mutableListOf()
+        displayList.addAll(order.filter { it != fixedIndex || !hasFixed })
+        return displayList
+    }
+
+    /** Drags the home sections up and down; a fixed first section stays put. */
+    private class HomeLayoutDragCallback(
+        private val displayList: MutableList<Int>,
+        private val adapter: RecyclerView.Adapter<*>,
+        private val hasFixed: Boolean,
+    ) : ItemTouchHelper.SimpleCallback(ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0) {
+        override fun onMove(
+            recyclerView: RecyclerView,
+            viewHolder: RecyclerView.ViewHolder,
+            target: RecyclerView.ViewHolder
+        ): Boolean {
+            val fromPos = viewHolder.bindingAdapterPosition
+            val toPos = target.bindingAdapterPosition
+
+            if (hasFixed && (fromPos == 0 || toPos == 0)) return false
+
+            val item = displayList.removeAt(fromPos)
+            displayList.add(toPos, item)
+            adapter.notifyItemMoved(fromPos, toPos)
+            return true
+        }
+
+        override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
+
+        override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+            super.clearView(recyclerView, viewHolder)
+            viewHolder.itemView.elevation = 0f
+        }
+
+        override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
+            super.onSelectedChanged(viewHolder, actionState)
+            if (actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
+                viewHolder?.itemView?.elevation = 8f
+            }
         }
     }
 

@@ -14,7 +14,10 @@ import ani.dantotsu.util.Logger
 import io.github.exttracker.AnimeTrackerSearchSource
 import io.github.exttracker.TrackerSearchSource
 import io.github.exttracker.Trackers
+import eu.kanade.tachiyomi.source.ResolvableSource
+import eu.kanade.tachiyomi.source.online.UriType
 import kotlinx.coroutines.CancellationException
+import eu.kanade.tachiyomi.source.online.ResolvableSource as LegacyResolvableSource
 import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
@@ -1091,7 +1094,17 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
             Logger.log("getMangaUpdate failed, using details + chapter list: ${e.message}")
             null
         }
-        if (update != null) return Pair(update.manga, update.chapters)
+        if (update != null) {
+            // tachiyomix 1.7 updates are lazy: fetch details and chapters together, each on its own
+            val (details, chapters) = coroutineScope {
+                val d = async { runCatching { update.manga() }.onFailure { if (it is CancellationException) throw it }.getOrNull() }
+                val c = async { runCatching { update.chapters() }.onFailure { if (it is CancellationException) throw it } }
+                d.await() to c.await()
+            }
+            // a failed chapter fetch falls through to getChapterList, which reports the source's error
+            chapters.getOrNull()?.let { return Pair(details, it) }
+            Logger.log("getMangaUpdate chapters failed, using details + chapter list: ${chapters.exceptionOrNull()?.message}")
+        }
         val details = try {
             source.getMangaDetails(sManga)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1136,7 +1149,7 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
             val res = source.getPageList(sChapter)
             // Page order is the list order (Mihon ignores Page.index), so re-index it.
             val reIndexedPages =
-                res.mapIndexed { index, page -> Page(index, page.url, page.imageUrl, page.uri) }
+                res.mapIndexed { index, page -> page.withIndex(index) }
             // Lets an expired image url be refreshed from this chapter's page list later.
             ani.dantotsu.media.manga.MangaImageFetcher.registerChapterPages(reIndexedPages, sChapter, source)
 
@@ -1166,7 +1179,7 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
                 Logger.log("source.name " + source.name)
                 val res = source.getPageList(sChapter)
                 val reIndexedPages =
-                    res.mapIndexed { index, page -> Page(index, page.url, page.imageUrl, page.uri) }
+                    res.mapIndexed { index, page -> page.withIndex(index) }
 
                 val semaphore = Semaphore(5)
                 val deferreds = reIndexedPages.map { page ->
@@ -1178,7 +1191,7 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
                                 page.imageUrl
                             }
                             val resolvedPage = if (imageUrl != page.imageUrl) {
-                                Page(page.index, page.url, imageUrl, page.uri)
+                                page.withIndex(page.index, imageUrl)
                             } else {
                                 page
                             }
@@ -1218,16 +1231,23 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
         val source = (extension.sources.getOrNull(sourceLanguage)
             ?: extension.sources.firstOrNull()) as? MangaSource ?: return emptyList()
 
+        resolveUrl(source, query)?.let { return listOf(it) }
+
         return try {
             val res = try {
                 source.getSearchManga(1, query, source.getFilterList())
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e // don't retry a cancelled search through the Rx fallback
             } catch (e: Throwable) {
-                if (source is CatalogueSource) {
+                if (e is CancellationException) throw e
+                Logger.log("getSearchManga failed for ${source.name}: ${e.stackTraceToString()}")
+                if (source !is CatalogueSource) throw e
+                // Older Rx sources only; on a suspend-API source this hits a stub, so keep the real error
+                try {
                     source.fetchSearchManga(1, query, source.getFilterList()).awaitSingle()
-                } else {
-                    throw e
+                } catch (fallback: Throwable) {
+                    if (fallback is CancellationException) throw fallback
+                    throw e.apply { addSuppressed(fallback) }
                 }
             }
             Logger.log("res observable: $res")
@@ -1250,6 +1270,26 @@ class DynamicMangaParser(extension: MangaExtension.Installed) : MangaParser() {
         }
     }
 
+
+    /** The manga a url from the source's own site points to, when the source can resolve it. */
+    private suspend fun resolveUrl(source: MangaSource, query: String): ShowResponse? {
+        val url = query.trim().takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return null
+        val manga = try {
+            when {
+                source is ResolvableSource && source.isResolvable(url) ->
+                    (source.resolve(url) as? ResolvableSource.Resource.Manga)?.manga
+                source is LegacyResolvableSource && source.getUriType(url) == UriType.Manga ->
+                    source.getManga(url)
+                else -> return null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.log("Resolving $url on ${source.name} failed: $e")
+            null
+        } ?: return null
+        return ShowResponse(manga.title, manga.url, manga.thumbnail_url.orEmpty(), manga)
+    }
 
     private fun convertMangasPageToShowResponse(mangasPage: MangasPage): List<ShowResponse> {
         // covers are often hotlink-protected: send the source's headers (Referer, UA)
@@ -1825,7 +1865,7 @@ private suspend fun searchByTrackers(
     lookup: suspend (tracker: String, externalId: String) -> List<ShowResponse>,
 ): ShowResponse? {
     val knownTrackers = buildMap {
-        if (mediaObj.id > 0) put(Trackers.ANILIST, mediaObj.id.toString())
+        mediaObj.anilistId?.let { put(Trackers.ANILIST, it.toString()) }
         mediaObj.idMAL?.takeIf { it > 0 }?.let { put(Trackers.MYANIMELIST, it.toString()) }
     }
     if (knownTrackers.isEmpty() || supportedTrackers.isEmpty()) return null
@@ -1853,3 +1893,8 @@ private suspend fun searchByTrackers(
     }
     return null
 }
+
+/** A copy of [this] page at [index], keeping its music key and uri. */
+@Suppress("DEPRECATION")
+private fun Page.withIndex(index: Int, imageUrl: String? = this.imageUrl): Page =
+    Page(index, url, imageUrl, musicKey).also { it.uri = uri }

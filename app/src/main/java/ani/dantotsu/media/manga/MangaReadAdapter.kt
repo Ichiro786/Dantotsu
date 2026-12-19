@@ -1,5 +1,6 @@
 package ani.dantotsu.media.manga
 
+import eu.kanade.tachiyomi.source.legacyLang
 import android.content.Intent
 import android.util.Log
 import android.view.LayoutInflater
@@ -114,7 +115,8 @@ class MangaReadAdapter(
 
         ui.showTorrent = false
         ui.showParty = false
-        ui.onNested = { showLayoutOptionsDialog(source) }
+        // read at tap time: the source picked after this bind, not the one it was bound with
+        ui.onNested = { showLayoutOptionsDialog(media.selected?.sourceIndex ?: source) }
 
         handleChapters()
     }
@@ -198,6 +200,8 @@ class MangaReadAdapter(
             }
         }
 
+        ui.onRefresh = { fragment.refreshList() }
+
         ui.onSettings = {
             (mangaReadSources[source] as? DynamicMangaParser)?.let { ext ->
                 fragment.openSettings(ext.extension)
@@ -220,7 +224,9 @@ class MangaReadAdapter(
             fragment.onNotificationPressed(it, ui.sourceText)
         }
 
-        subscribeButton(false)
+        // A rebind recreates the button; keep the state the loaded list gave it, or a list that
+        // loaded before this bind would leave the bell disabled.
+        subscribe?.enabled(subscribeEnabled)
 
         ui.subscribeView.setOnLongClickListener {
             openSettings(fragment.requireContext(), CHANNEL_SUBSCRIPTION_CHECK)
@@ -314,7 +320,10 @@ class MangaReadAdapter(
         }
     }
 
+    private var subscribeEnabled = false
+
     fun subscribeButton(enabled: Boolean) {
+        subscribeEnabled = enabled
         subscribe?.enabled(enabled)
     }
 
@@ -459,7 +468,7 @@ class MangaReadAdapter(
                 } catch (e: IndexOutOfBoundsException) {
                     parser.extension.sources.firstOrNull()?.lang ?: "Unknown"
                 }
-                val names = parser.extension.sources.map { LanguageMapper.getLanguageName(it.lang) }
+                val names = parser.extension.sources.map { LanguageMapper.getLanguageName(it.legacyLang) }
                 ui.languageNames = names
                 ui.languageVisible = names.size > 1
             }

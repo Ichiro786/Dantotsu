@@ -23,12 +23,15 @@ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.davemorrissey.labs.subscaleview.decoder.DecoderFactory
 import com.davemorrissey.labs.subscaleview.decoder.ImageRegionDecoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.withContext
+
+private const val PAGE_TIMEOUT_MS = 20_000L
 
 open class ImageAdapter(
     activity: MangaReaderActivity,
@@ -103,37 +106,36 @@ open class ImageAdapter(
         return activity.loadBitmap(link, transforms, pageItem.image)
     }
 
+    /**
+     * The fetch blocks inside Glide or the extension and does not notice cancellation, so it is
+     * awaited from outside: a request that never answers gives up instead of spinning forever.
+     */
+    private suspend fun loadBitmapOrTimeout(position: Int, parent: View): Bitmap? {
+        val load = activity.lifecycleScope.async { loadBitmap(position, parent) }
+        return withTimeoutOrNull(PAGE_TIMEOUT_MS) { load.await() } ?: run {
+            load.cancel()
+            null
+        }
+    }
+
     override suspend fun loadImage(position: Int, parent: View): Boolean {
         val imageView = parent.findViewById<SubsamplingScaleImageView>(R.id.imgProgImageNoGestures)
             ?: return false
         val progress = parent.findViewById<View>(R.id.imgProgProgress) ?: return false
-
-        val errorView = parent.findViewById<View>(R.id.imgProgError)
 
         // Captured now: a chapter prepended while this page loads shifts every position.
         val sizeKey = itemSizeKey(position)
         parent.setTag(R.id.imgProgImageNoGestures, null)
         imageView.recycle()
         imageView.visibility = View.GONE
-        errorView?.visibility = View.GONE
         progress.visibility = View.VISIBLE
 
-        var bitmap = loadBitmap(position, parent)
+        var bitmap = loadBitmapOrTimeout(position, parent)
         if (bitmap == null && currentCoroutineContext().isActive) {
             delay(350)
-            bitmap = loadBitmap(position, parent)
+            bitmap = loadBitmapOrTimeout(position, parent)
         }
         if (bitmap == null) {
-            // Every route failed: show a Retry instead of spinning forever.
-            if (currentCoroutineContext().isActive) {
-                progress.visibility = View.GONE
-                errorView?.visibility = View.VISIBLE
-                parent.findViewById<View>(R.id.imgProgRetry)?.setOnClickListener {
-                    val pos = (parent.parent as? RecyclerView)?.getChildAdapterPosition(parent)
-                        ?.takeIf { it != RecyclerView.NO_POSITION } ?: position
-                    activity.lifecycleScope.launch { loadImage(pos, parent) }
-                }
-            }
             return false
         }
 

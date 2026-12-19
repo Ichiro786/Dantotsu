@@ -67,12 +67,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.max
 import kotlin.math.min
 
 import androidx.compose.ui.platform.ComposeView
+import ani.dantotsu.ui.adaptive.LocalScreenLayout
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import ani.dantotsu.ui.theme.DantotsuTheme
 class HomeFragment : Fragment() {
@@ -102,7 +105,11 @@ class HomeFragment : Fragment() {
         viewCreated = true
         return ComposeView(ctx).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
-            setContent { DantotsuTheme { HomeScreen(ui, navBarHeight) } }
+            setContent {
+                DantotsuTheme {
+                    if (LocalScreenLayout.current.isBigScreen) BigHomeScreen(ui) else HomeScreen(ui, navBarHeight)
+                }
+            }
         }
     }
 
@@ -149,7 +156,7 @@ class HomeFragment : Fragment() {
 
     private fun bindUserStats() {
         val service = MediaServiceType.current()
-        ui.showEpisodes = service == MediaServiceType.ANILIST || service == MediaServiceType.MAL
+        ui.showEpisodes = service != MediaServiceType.MANGABAKA
         when (service) {
             MediaServiceType.ANILIST -> {
                 ui.episodes = Anilist.episodesWatched.toString()
@@ -160,7 +167,10 @@ class HomeFragment : Fragment() {
                 ui.chapters = MAL.chaptersRead?.toString() ?: "—"
             }
             MediaServiceType.MANGABAKA -> ui.chapters = MangaBaka.chaptersRead?.toString() ?: "—"
-            MediaServiceType.COMICK -> ui.chapters = Comick.chaptersRead?.toString() ?: "—"
+            MediaServiceType.COMICK -> {
+                ui.episodes = Comick.episodesWatched?.toString() ?: "—"
+                ui.chapters = Comick.chaptersRead?.toString() ?: "—"
+            }
         }
         updateNotificationDot()
     }
@@ -194,7 +204,7 @@ class HomeFragment : Fragment() {
         }
         val isMangaBaka = service == MediaServiceType.MANGABAKA
         ui.animeListLabel = if (isMangaBaka) R.string.novel_list else R.string.anime_list
-        ui.animeListVisible = service != MediaServiceType.COMICK
+        ui.animeListVisible = true
         ui.onAnimeList = {
             ContextCompat.startActivity(
                 requireActivity(), Intent(requireActivity(), ListActivity::class.java)
@@ -456,14 +466,17 @@ class HomeFragment : Fragment() {
     private fun setupRateLimitBanner() {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                Anilist.rateLimitState.collect { state ->
-                    if (!viewCreated) return@collect
+                // collectLatest: a new state stops the previous countdown
+                Anilist.rateLimitState.collectLatest { state ->
+                    if (!viewCreated) return@collectLatest
                     val inRescueMode: Boolean = PrefManager.getVal(PrefName.RescueMode)
                     val showBanner = !inRescueMode && (state.waiting || state.exhausted)
                     ui.rateLimitVisible = showBanner
-                    if (showBanner) {
+                    if (!showBanner) return@collectLatest
+                    ui.rateLimitProgress = state.waiting
+                    // redrawn every second, so the seconds count down while AniList is waited on
+                    while (true) {
                         val remainingSec = ((state.retryAtEpochMs - System.currentTimeMillis() + 999L) / 1000L).coerceAtLeast(0L)
-                        ui.rateLimitProgress = state.waiting
                         ui.rateLimitText = when {
                             state.waiting && remainingSec > 0L ->
                                 getString(R.string.anilist_rate_limit_waiting, remainingSec)
@@ -472,6 +485,8 @@ class HomeFragment : Fragment() {
                             else ->
                                 getString(R.string.anilist_rate_limit_exhausted)
                         }
+                        if (!state.waiting || remainingSec <= 0L) break
+                        delay(1000L - System.currentTimeMillis() % 1000L)
                     }
                 }
             }

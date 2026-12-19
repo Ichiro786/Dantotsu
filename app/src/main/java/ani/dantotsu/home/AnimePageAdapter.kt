@@ -35,7 +35,9 @@ import androidx.lifecycle.MutableLiveData
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import ani.dantotsu.R
+import ani.dantotsu.ui.adaptive.screenLayout
 import ani.dantotsu.media.CalendarActivity
+import ani.dantotsu.connections.MediaServiceType
 import ani.dantotsu.getAppString
 import ani.dantotsu.media.GenreActivity
 import ani.dantotsu.media.Media
@@ -49,10 +51,12 @@ class AnimePageAdapter : RecyclerView.Adapter<ComposeItemHolder>() {
     val ready = MutableLiveData(false)
     private val header = HomeHeaderState()
     private var readyState by mutableStateOf(false)
-    private val recently = HomeRow(getAppString(R.string.updated))
-    private val movies = HomeRow(getAppString(R.string.trending_movies))
+    /** Comick has its own anime catalog, genres and schedule, but no movie or favourite feeds. */
+    private val comick = MediaServiceType.current() == MediaServiceType.COMICK
+    private val recently = HomeRow(getAppString(if (comick) R.string.trending_anime else R.string.updated))
+    private val movies = HomeRow(getAppString(R.string.trending_movies)).apply { gone = comick }
     private val topRated = HomeRow(getAppString(R.string.top_rated))
-    private val mostFav = HomeRow(getAppString(R.string.most_favourite))
+    private val mostFav = HomeRow(getAppString(R.string.most_favourite)).apply { gone = comick }
     private var popularVisible by mutableStateOf(false)
     private var seasonsVisible by mutableStateOf(false)
 
@@ -82,10 +86,21 @@ class AnimePageAdapter : RecyclerView.Adapter<ComposeItemHolder>() {
 
     @OptIn(ExperimentalFoundationApi::class)
     override fun onBindViewHolder(holder: ComposeItemHolder, position: Int) {
+        big = holder.itemView.context.screenLayout().isBigScreen
         holder.show {
             val context = LocalContext.current
+            if (big) {
+                BigAnimeHeader()
+                return@show
+            }
             Column(Modifier.fillMaxWidth()) {
-                TrendingHeader(header, isAnime = true, ready = readyState)
+                // Comick's episode activity sits beside the search bar.
+                val actions = if (comick) listOf(
+                    HeaderAction(R.drawable.ic_round_video_library_24, stringResource(R.string.episode_activity)) {
+                        ani.dantotsu.media.comick.ComickEpisodesActivity.open(context)
+                    }
+                ) else emptyList()
+                TrendingHeader(header, isAnime = true, ready = readyState, actions = actions)
                 Row(Modifier.align(Alignment.CenterHorizontally).horizontalScroll(rememberScrollState()).padding(horizontal = 2.dp)) {
                     listOf(R.string.previous_season, R.string.this_season, R.string.next_season).forEachIndexed { i, res ->
                         // Material chip: 48dp touch height around a 32dp outlined chip
@@ -111,9 +126,7 @@ class AnimePageAdapter : RecyclerView.Adapter<ComposeItemHolder>() {
                         stringResource(R.string.genres),
                         "https://s4.anilist.co/file/anilistcdn/media/anime/banner/16498-8jpFCOcDmneX.jpg",
                         0.75f, order = 0,
-                    ) {
-                        ContextCompat.startActivity(context, Intent(context, GenreActivity::class.java).putExtra("type", "ANIME"), null)
-                    }
+                    ) { openGenres(context) }
                     BannerCard(
                         stringResource(R.string.release_calendar),
                         "https://s4.anilist.co/file/anilistcdn/media/anime/banner/125367-hGPJLSNfprO3.jpg",
@@ -141,6 +154,43 @@ class AnimePageAdapter : RecyclerView.Adapter<ComposeItemHolder>() {
     }
 
     override fun getItemCount(): Int = 1
+
+    /** Whether this page is on a tablet or TV, where it has no trending pager but still wants the trending shows. */
+    var big = false
+        private set
+
+    val wantsTrending get() = big || trendingViewPager != null
+
+    @androidx.compose.runtime.Composable
+    private fun BigAnimeHeader() {
+        val context = LocalContext.current
+        BigBrowseHeader(
+            header, reason = stringResource(R.string.trending_anime),
+            rows = listOf(recently, movies, topRated, mostFav),
+            shortcuts = {
+                listOf(R.string.previous_season, R.string.this_season, R.string.next_season).forEachIndexed { i, res ->
+                    BrowsePill(stringResource(res), onLongClick = { onSeasonLongClick(i) }) { onSeasonClick(i) }
+                }
+                BrowsePill(stringResource(R.string.genres)) { openGenres(context) }
+                if (comick) BrowsePill(stringResource(R.string.episode_activity)) { ani.dantotsu.media.comick.ComickEpisodesActivity.open(context) }
+                BrowsePill(stringResource(R.string.release_calendar)) {
+                    ContextCompat.startActivity(context, Intent(context, CalendarActivity::class.java), null)
+                }
+            },
+            popular = {
+                PopularHeader(stringResource(R.string.popular_anime), PrefManager.getVal(PrefName.PopularAnimeList), popularVisible) {
+                    onIncludeListClick.invoke(it)
+                    PrefManager.setVal(PrefName.PopularAnimeList, it)
+                }
+            },
+        )
+    }
+
+    /** Comick's own genres and categories under Comick; AniList's genre page otherwise. */
+    private fun openGenres(context: android.content.Context) {
+        if (comick) ani.dantotsu.media.comick.ComickBrowseActivity.open(context, "ANIME")
+        else ContextCompat.startActivity(context, Intent(context, GenreActivity::class.java).putExtra("type", "ANIME"), null)
+    }
 
     fun updateTrending(adaptor: MediaAdaptor) {
         header.trendingAdapter = adaptor

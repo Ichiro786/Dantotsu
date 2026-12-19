@@ -155,20 +155,26 @@ fun Modifier.slideEntrance(fromSide: Boolean = false, order: Int = 0): Modifier 
     val alpha = remember { Animatable(if (done) 1f else 0f) }
     val shift = remember { Animatable(if (done) 0f else 1f) }
     LaunchedEffect(Unit) {
-        if (!done) {
-            val wait = (order * 0.25f * 750 * speed).toLong()
-            // timed on the clock as well: a stalled animation must not leave a row faded or off to the side
-            withTimeoutOrNull(wait + (750 * speed).toLong() + 100) {
-                delay(wait)
-                launch { alpha.animateTo(1f, tween((500 * speed).toInt())) }
-                val overshoot = OvershootInterpolator(1.1f)
-                shift.animateTo(0f, tween((750 * speed).toInt(), easing = Easing { overshoot.getInterpolation(it) }))
+        // finally: an animation cut short (the tabs rebuilt after a service change) still ends in place
+        try {
+            if (!done) {
+                val wait = (order * 0.25f * 750 * speed).toLong()
+                // timed on the clock as well: a stalled animation must not leave a row faded or off to the side
+                withTimeoutOrNull(wait + (750 * speed).toLong() + 100) {
+                    delay(wait)
+                    launch { alpha.animateTo(1f, tween((500 * speed).toInt())) }
+                    val overshoot = OvershootInterpolator(1.1f)
+                    shift.animateTo(0f, tween((750 * speed).toInt(), easing = Easing { overshoot.getInterpolation(it) }))
+                }
             }
+        } finally {
             done = true
         }
-        alpha.snapTo(1f)
-        shift.snapTo(0f)
     }
+    // Once done the layer is dropped in composition, not in the draw block: a ComposeView in a list stops
+    // watching draw-block reads while it is detached (as when the tabs are rebuilt after a service change),
+    // so a layer could keep the faded, shifted values it last drew.
+    if (done) return this
     return graphicsLayer {
         this.alpha = alpha.value
         if (fromSide) translationX = shift.value * size.width else translationY = shift.value * size.height

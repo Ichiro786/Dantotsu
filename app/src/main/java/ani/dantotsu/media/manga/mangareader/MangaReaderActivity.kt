@@ -61,7 +61,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
-import com.google.android.material.slider.Slider
+import ani.dantotsu.ui.components.SliderHandle
 import ani.dantotsu.GesturesListener
 import ani.dantotsu.NoPaddingArrayAdapter
 import ani.dantotsu.R
@@ -215,9 +215,7 @@ class MangaReaderActivity : AppCompatActivity() {
     }
 
     private fun checkNotch() {
-        binding.mangaReaderTopLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-            topMargin = notchHeight ?: return@updateLayoutParams
-        }
+        binding.mangaReaderTopLayout.topMargin = notchHeight ?: return
     }
 
     private fun hideSystemBars() {
@@ -744,7 +742,10 @@ class MangaReaderActivity : AppCompatActivity() {
         } else if (isOnline(context) && !offline && !incognito && rpcenabled) {
             lifecycleScope.launch {
                 val buttons = mutableListOf<RPC.Link>()
-                buttons.add(RPC.Link("View Manga", "https://anilist.co/manga/${media.id}/"))
+                // The AniList page when the title maps to one; Comick / MangaBaka titles otherwise link their own page.
+                (media.anilistId?.let { "https://anilist.co/manga/$it/" }
+                    ?: media.shareLink.takeIf { media.origin == "comick" || media.origin == "mangabaka" })
+                    ?.let { buttons.add(RPC.Link("View Manga", it)) }
                 media.idMAL?.let {
                     buttons.add(RPC.Link("View on MyAnimeList", "https://myanimelist.net/manga/$it"))
                 }
@@ -1079,10 +1080,9 @@ class MangaReaderActivity : AppCompatActivity() {
         val child = binding.mangaReaderRecycler.findChildViewUnder(e.x, e.y) ?: return false
         val frameLayout = child as? GestureFrameLayout ?: return false
         val pos = binding.mangaReaderRecycler.getChildAdapterPosition(child)
+        val onClosed: () -> Unit = { imageAdapter?.reloadPage(frameLayout, onlyIfNotShown = true) }
         val callback: (ImageViewDialog) -> Unit = { dialog ->
-            lifecycleScope.launch {
-                imageAdapter?.loadImage(pos, frameLayout)
-            }
+            imageAdapter?.reloadPage(frameLayout)
             binding.mangaReaderRecycler.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             dialog.dismiss()
         }
@@ -1091,18 +1091,19 @@ class MangaReaderActivity : AppCompatActivity() {
                 val pagePos = (item.pageNumber - 1).coerceAtLeast(0)
                 val nextPage = item.second
                 if (defaultSettings.direction != LEFT_TO_RIGHT && nextPage != null)
-                    onImageLongClicked(pagePos, nextPage, item.first, callback)
+                    onImageLongClicked(pagePos, nextPage, item.first, onClosed, callback)
                 else
-                    onImageLongClicked(pagePos, item.first, nextPage, callback)
+                    onImageLongClicked(pagePos, item.first, nextPage, onClosed, callback)
             }
             is ReaderItem.Page -> onImageLongClicked(
                 (item.pageNumber - 1).coerceAtLeast(0),
                 item.image,
                 null,
+                onClosed,
                 callback
             )
             else -> chapImages?.getOrNull(pos)?.let {
-                onImageLongClicked(pos, it, null, callback)
+                onImageLongClicked(pos, it, null, onClosed, callback)
             } ?: false
         }
     }
@@ -1572,29 +1573,8 @@ class MangaReaderActivity : AppCompatActivity() {
             return
         }
 
-        if (defaultSettings.horizontalScrollBar) {
-            binding.mangaReaderSliderContainer.updateLayoutParams {
-                height = ViewGroup.LayoutParams.WRAP_CONTENT
-                width = ViewGroup.LayoutParams.WRAP_CONTENT
-            }
-            binding.mangaReaderSlider.apply {
-                updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                    width = ViewGroup.LayoutParams.MATCH_PARENT
-                }
-                rotation = 0f
-            }
-        } else {
-            binding.mangaReaderSliderContainer.updateLayoutParams {
-                height = ViewGroup.LayoutParams.MATCH_PARENT
-                width = 48f.px
-            }
-            binding.mangaReaderSlider.apply {
-                updateLayoutParams {
-                    width = binding.mangaReaderSliderContainer.height - 16f.px
-                }
-                rotation = 90f
-            }
-        }
+        // along the bottom, or a 48dp bar down the side with the slider turned upright
+        binding.mangaReaderSliderContainer.vertical = !defaultSettings.horizontalScrollBar
         binding.mangaReaderSliderContainer.visibility = View.VISIBLE
         binding.mangaReaderSlider.layoutDirection =
             if (directionRLBT) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
@@ -1908,6 +1888,7 @@ class MangaReaderActivity : AppCompatActivity() {
         pos: Int,
         img1: MangaImage,
         img2: MangaImage?,
+        onClosed: (() -> Unit)? = null,
         callback: ((ImageViewDialog) -> Unit)? = null
     ): Boolean {
         if (!defaultSettings.longClickImage) return false
@@ -1936,6 +1917,7 @@ class MangaReaderActivity : AppCompatActivity() {
             trans1 = transforms1.ifEmpty { null }
             trans2 = transforms2.ifEmpty { null }
             onReloadPressed = callback
+            onDismissed = onClosed
             show(supportFragmentManager, "image")
         }
         return true
@@ -2317,7 +2299,7 @@ class MangaReaderActivity : AppCompatActivity() {
         enqueueSmartDownload(nextChapter)
     }
 
-    private fun Slider.updateRangeAndValue(to: Float, currentVal: Float, from: Float = 1f) {
+    private fun SliderHandle.updateRangeAndValue(to: Float, currentVal: Float, from: Float = 1f) {
         val safeTo = if (to >= from) to else from + 0.01f
         val safeVal = currentVal.coerceIn(from, safeTo)
 
