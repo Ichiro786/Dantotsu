@@ -39,6 +39,10 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 object AppUpdater {
+    // The alpha (beta-channel) build used to be the debuggable one; it no longer is, so the update
+    // channel follows the build type instead of BuildConfig.DEBUG.
+    private val isBetaBuild = BuildConfig.BUILD_TYPE == "alpha"
+
     private val fallbackStableUrl: String
         get() = "aHR0cHM6Ly9hcGkuZGFudG90c3UuYXBwL3VwZGF0ZXMvc3RhYmxl".decodeBase64ToString()
     private val fallbackBetaUrl: String
@@ -262,11 +266,11 @@ object AppUpdater {
             Triple(customUpdate.first, customUpdate.second, true)
         } else {
             val originalUpdate = try {
-                fetchFromGithub(repo, BuildConfig.DEBUG)
+                fetchFromGithub(repo, isBetaBuild)
             } catch (e: Exception) {
                 Logger.log("Github fetch failed, trying fallback: ${e.message}")
                 try {
-                    fetchFromFallback(BuildConfig.DEBUG)
+                    fetchFromFallback(isBetaBuild)
                 } catch (e: Exception) {
                     Logger.log("Fallback fetch failed: ${e.message}")
                     null
@@ -286,7 +290,7 @@ object AppUpdater {
         activity.runOnUiThread {
             CustomBottomDialog.newInstance().apply {
                 setTitleText(
-                    "${if (BuildConfig.DEBUG) "Beta " else ""}Update " + currContext()!!.getString(
+                    "${if (isBetaBuild) "Beta " else ""}Update " + currContext()!!.getString(
                         R.string.available
                     )
                 )
@@ -339,7 +343,7 @@ object AppUpdater {
                 ?: try {
                     fetchApkUrlFromGithub(repo, version)
                 } catch (e: Exception) {
-                    fetchApkUrlFromFallback(version, BuildConfig.DEBUG)
+                    fetchApkUrlFromFallback(version, isBetaBuild)
                 }
         } else {
             try {
@@ -347,7 +351,7 @@ object AppUpdater {
             } catch (e: Exception) {
                 Logger.log("Github APK fetch failed, trying fallback: ${e.message}")
                 try {
-                    fetchApkUrlFromFallback(version, BuildConfig.DEBUG)
+                    fetchApkUrlFromFallback(version, isBetaBuild)
                 } catch (e: Exception) {
                     Logger.log("Fallback APK fetch failed: ${e.message}")
                     null

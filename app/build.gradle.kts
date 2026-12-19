@@ -91,8 +91,10 @@ android {
             versionNameSuffix = "-alpha01"
             manifestPlaceholders["icon_placeholder"] = "@mipmap/ic_launcher_alpha"
             manifestPlaceholders["icon_placeholder_round"] = "@mipmap/ic_launcher_alpha_round"
-            isDebuggable = true
-            isJniDebuggable = true
+            // Not debuggable: ART runs debuggable apps without AOT/baseline profiles and with slower
+            // JIT code (Compose jank, slow cold start), and AGP packages no baseline.prof for them.
+            isDebuggable = false
+            isJniDebuggable = false
             isMinifyEnabled = false
             isShrinkResources = false
             isDefault = true
@@ -117,6 +119,11 @@ android {
                 "proguard-rules.pro"
             )
         }
+    }
+
+    lint {
+        // lintVital would now run on every (non-debuggable) alpha CI build; lint is run on its own
+        checkReleaseBuilds = false
     }
 
     buildFeatures {

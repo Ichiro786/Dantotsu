@@ -33,12 +33,19 @@ import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 object Logger {
-    var file: File? = null
+    @Volatile var file: File? = null
     private val loggerExecutor = Executors.newSingleThreadExecutor()
 
     fun init(context: Context) {
+        if (!PrefManager.getVal<Boolean>(PrefName.LogToFile) || file != null) return
+        // file I/O and the device-info probe (WebView package lookup) stay off the main thread during
+        // App.onCreate; the logger's single thread runs this before any queued log line
+        loggerExecutor.execute { initFile(context) }
+    }
+
+    private fun initFile(context: Context) {
         try {
-            if (!PrefManager.getVal<Boolean>(PrefName.LogToFile) || file != null) return
+            if (file != null) return
             file = File(context.getExternalFilesDir(null), "log.txt")
             if (file?.exists() == true) {
                 if (file!!.length() > 1024 * 1024 * 5) { // 5 MB

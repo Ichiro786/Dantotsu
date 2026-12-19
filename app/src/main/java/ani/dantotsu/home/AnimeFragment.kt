@@ -285,15 +285,19 @@ class AnimeFragment : Fragment() {
             if (it && !running) {
                 running = true
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    // The user data (avatar, list ids) loads beside the catalog instead of before it:
+                    // the catalog doesn't need it, and waiting for it held even the disk-cached
+                    // sections behind an AniList round trip on every cold start.
+                    // set before the catalog load: its cache key is scoped by the user id
+                    if (Anilist.userid == null) {
+                        Anilist.userid =
+                            PrefManager.getNullableVal<String>(PrefName.AnilistUserId, null)
+                                ?.toIntOrNull()
+                    }
+                    launch(Dispatchers.IO) {
                         if (ani.dantotsu.connections.MediaServiceType.current() != ani.dantotsu.connections.MediaServiceType.ANILIST) {
                             withContext(Dispatchers.Main) { load() }
                         } else {
-                            if (Anilist.userid == null) {
-                                Anilist.userid =
-                                    PrefManager.getNullableVal<String>(PrefName.AnilistUserId, null)
-                                        ?.toIntOrNull()
-                            }
                             getUserId(context) {
                                 load()
                             }
