@@ -467,9 +467,9 @@ class MangaReaderActivity : AppCompatActivity() {
             }
         }
 
-        binding.mangaReaderSlider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
-            override fun onStartTrackingTouch(slider: Slider) {}
-            override fun onStopTrackingTouch(slider: Slider) {
+        binding.mangaReaderSlider.addOnSliderTouchListener(object : SliderHandle.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: SliderHandle) {}
+            override fun onStopTrackingTouch(slider: SliderHandle) {
                 if (pendingSeekPage > 0) {
                     seekHandler.removeCallbacks(seekRunnable)
                     seekRunnable.run()
